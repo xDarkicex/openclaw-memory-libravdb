@@ -121,27 +121,79 @@ export interface Speaker {
   displayName: string;
 }
 
-export function extractSpeakers(
-  messages: OpenClawCompatibleMessage[],
-): Speaker[] {
-  const seen = new Set<string>();
-  const speakers: Speaker[] = [];
-  for (const msg of messages) {
-    if (msg.role !== "user") continue;
-    const text = normalizeKernelContent(msg.content);
-    for (const line of text.split("\n")) {
-      const match = line.match(MULTI_SPEAKER_LINE_RE);
-      if (match) {
-        const displayName = match[1].trim();
-        const name = displayName.toLowerCase();
-        if (name && !ASSISTANT_SPEAKER_RE.test(name) && !seen.has(name)) {
-          seen.add(name);
-          speakers.push({ name, displayName });
-        }
-      }
-    }
+function collectSpeakers(text: string, found: Map<string, Speaker>) {
+  for (const line of text.split("\n")) {
+    const match = line.match(MULTI_SPEAKER_LINE_RE);
+    if (!match) continue;
+    const displayName = match[1].trim();
+    const name = displayName.toLowerCase();
+    if (!name || ASSISTANT_SPEAKER_RE.test(name) || found.has(name)) continue;
+    found.set(name, { name, displayName });
   }
-  return speakers;
+}
+
+export function extractSpeakers(messages: OpenClawCompatibleMessage[]): Speaker[] {
+  const found = new Map<string, Speaker>();
+  for (const msg of messages) {
+    if (msg.role === "user") collectSpeakers(normalizeKernelContent(msg.content), found);
+  }
+  return [...found.values()];
+}
+
+// Check the mutable user-message prefix on every call. Only newly appended
+// user text needs metadata stripping, line splitting and speaker parsing.
+export function createSpeakerIndex() {
+  type Snapshot = { rows: string[]; found: Map<string, Speaker>; size: number };
+  const sessions = new Map<string, Snapshot>();
+  const maxSize = 4 * 1024 * 1024;
+  let size = 0;
+
+  function forget(id: string) {
+    const entry = sessions.get(id);
+    if (entry) size -= entry.size;
+    sessions.delete(id);
+  }
+
+  function remember(id: string, entry: Snapshot) {
+    if (entry.size > maxSize) return;
+    while (sessions.size >= 64 || size + entry.size > maxSize) {
+      forget(sessions.keys().next().value!);
+    }
+    size += entry.size;
+    sessions.set(id, entry);
+  }
+
+  function prefixEnd(rows: string[], messages: OpenClawCompatibleMessage[]) {
+    let row = 0;
+    let index = 0;
+    while (row < rows.length && index < messages.length) {
+      const message = messages[index++]!;
+      if (message.role !== "user") continue;
+      if (rows[row++] !== renderKernelContent(message.content)) return -1;
+    }
+    return row === rows.length ? index : -1;
+  }
+
+  function speakers(id: string | undefined, messages: OpenClawCompatibleMessage[]) {
+    if (!id) return extractSpeakers(messages);
+    const old = sessions.get(id);
+    forget(id);
+    const start = old ? prefixEnd(old.rows, messages) : -1;
+    const state = old && start >= 0
+      ? old : { rows: [] as string[], found: new Map<string, Speaker>(), size: 0 };
+    for (let i = Math.max(start, 0); i < messages.length; i++) {
+      const message = messages[i]!;
+      if (message.role !== "user") continue;
+      const raw = renderKernelContent(message.content);
+      collectSpeakers(normalizeKernelContent(raw), state.found);
+      state.rows.push(raw);
+      state.size += raw.length + 32;
+    }
+    remember(id, state);
+    return [...state.found.values()];
+  }
+
+  return { speakers, forget, clear() { sessions.clear(); size = 0; } };
 }
 
 const OPENCLAW_METADATA_HEADERS = [
@@ -1585,7 +1637,7 @@ function extractExactRecallFactText(text: string, token: string): string {
 /**
  * Escapes special characters in memory fact text for safe rendering.
  */
-function escapeMemoryFactText(text: string): string {
+export function escapeMemoryFactText(text: string): string {
   return text
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")

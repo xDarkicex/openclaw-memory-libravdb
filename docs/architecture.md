@@ -125,6 +125,21 @@ before extending a cached SHA-256 digest. The host can mutate old messages,
 so validation still visits the prefix and renders structured content. An edit,
 rewind or cache eviction causes a rebuild. Cached strings stay in memory only.
 
+### Multi-speaker prompts
+
+For supported chat providers the prompt hook discovers participants in user
+messages, skips the main user and bots, and keeps the first display spelling
+and encounter order. It checks cached user text before parsing appended lines.
+Edits and rewinds rebuild the index. Without a session ID it scans the supplied
+messages directly. Session end and reset discard the corresponding index.
+
+Each daemon client runs up to eight speaker-card reads concurrently across
+overlapping prompts. All eligible speakers are considered. Only in-flight
+lookups for the same client and normalized name are shared. A later prompt
+fetches fresh cards. An unavailable card does not block inclusion of the
+others. Display names and card text are escaped when constructing the prompt,
+and the hook labels the content as untrusted background data.
+
 ### Turn checkpoints and recovery
 
 One queue serializes writes for a session in the gateway process. Independent

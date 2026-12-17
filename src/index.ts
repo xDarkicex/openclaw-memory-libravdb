@@ -1,9 +1,10 @@
+import { speakerContext } from "./speaker-context.js";
 import { createAgentExclusionGuard } from "./agent-exclusion.js";
 import { resolveIdentity, resolveTenantKey, resolveReadTenants } from "./identity.js";
 import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { registerMemoryCli } from "./cli.js";
 import { registerMemoryCliMetadata } from "./cli-descriptors.js";
-import { buildContextEngineFactory, clearCompactedProjectionState, clearSessionTrigger, createCompactedProjectionState, extractSpeakers, normalizeKernelMessage, setSessionTrigger } from "./context-engine.js";
+import { buildContextEngineFactory, clearCompactedProjectionState, clearSessionTrigger, createCompactedProjectionState, createSpeakerIndex, normalizeKernelMessage, setSessionTrigger } from "./context-engine.js";
 import { createBeforeResetHook, createSessionEndHook } from "./lifecycle-hooks.js";
 import { createDreamPromotionHandle } from "./dream-promotion.js";
 import { createMarkdownIngestionHandle } from "./markdown-ingest.js";
@@ -359,6 +360,7 @@ export function register(api: OpenClawPluginApi) {
   });
 
   // Phase 2 — inject speaker cards for non-main users in multi-speaker channels.
+  const speakerIndex = createSpeakerIndex();
   const MULTI_SPEAKER_PROVIDERS = new Set([
     "discord", "telegram", "imessage", "slack",
     "whatsapp", "signal", "matrix", "irc",
@@ -374,7 +376,7 @@ export function register(api: OpenClawPluginApi) {
 
     const e = event as Record<string, unknown>;
     const messages = (e.messages ?? []) as Array<{ role: string; content: string | unknown[] }>;
-    const speakers = extractSpeakers(messages);
+    const speakers = speakerIndex.speakers(c.sessionId as string | undefined, messages);
     if (speakers.length === 0) return;
 
     const mainIdentity = resolveIdentity({
@@ -390,22 +392,7 @@ export function register(api: OpenClawPluginApi) {
 
     try {
       const client = await runtime.getClient(c);
-      const results = await Promise.all(
-        otherSpeakers.map(async (speaker) => {
-          try {
-            const resp = await client.getUserCard({ userId: speaker.name });
-            if (!resp.cardJson) return null;
-            let card: string;
-            try { card = JSON.parse(resp.cardJson).card ?? resp.cardJson; }
-            catch { card = resp.cardJson; }
-            if (!card || !card.trim()) return null;
-            return `<speaker_context speaker="${speaker.displayName}">\nThe current speaker is ${speaker.displayName}:\n${card.trim()}\n</speaker_context>`;
-          } catch { return null; }
-        })
-      );
-      const validCards = results.filter((c): c is string => c !== null);
-      if (validCards.length === 0) return;
-      return { appendSystemContext: validCards.join("\n") };
+      return await speakerContext(client, otherSpeakers);
     } catch (error) {
       logger.warn?.(
         `LibraVDB speaker card injection failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -443,6 +430,7 @@ export function register(api: OpenClawPluginApi) {
       (ctx as Record<string, unknown> | undefined)?.sessionId
     ) as string | undefined;
     if (sessionId) {
+      speakerIndex.forget(sessionId);
       clearSessionTrigger(sessionId);
       clearCompactedProjectionState(compactedProjectionState, sessionId);
     }
@@ -451,7 +439,10 @@ export function register(api: OpenClawPluginApi) {
   const beforeResetHook = createBeforeResetHook(runtime, logger);
   api.on("before_reset", async (event, ctx) => {
     const sessionId = (ctx as Record<string, unknown> | undefined)?.sessionId as string | undefined;
-    if (sessionId) clearCompactedProjectionState(compactedProjectionState, sessionId);
+    if (sessionId) {
+      speakerIndex.forget(sessionId);
+      clearCompactedProjectionState(compactedProjectionState, sessionId);
+    }
     if (!isExcluded(ctx)) await beforeResetHook(event, ctx);
   });
   const sessionEndHook = createSessionEndHook(runtime, logger);
@@ -467,6 +458,7 @@ export function register(api: OpenClawPluginApi) {
     }
   });
   api.on("gateway_stop", async () => {
+    speakerIndex.clear();
     await runtime.shutdown();
   });
 }
