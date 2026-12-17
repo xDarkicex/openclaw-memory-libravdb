@@ -3,7 +3,7 @@ import { createAgentExclusionGuard } from "./agent-exclusion.js";
 import type { LibravDBClient } from "./libravdb-client.js";
 import { resolveDurableNamespace, resolveUserCollection } from "./memory-scopes.js";
 import { resolveIdentity } from "./identity.js";
-import { detectDreamQuerySignal, resolveDreamCollection } from "./dream-routing.js";
+import { isDreamPrompt, detectDreamQuerySignal, resolveDreamCollection } from "./dream-routing.js";
 import type { PluginConfig, LoggerLike } from "./types.js";
 import type { SearchResult as ProtoSearchResult } from "@xdarkicex/libravdb-contracts";
 import { searchResultKey, searchResultPath, type RoutedSearchResult } from "./record-reference.js";
@@ -131,7 +131,8 @@ function createMemorySearchManager(
       const dreamCollection = dreamQuery.active && cfg.crossSessionRecall !== false && searchCorpus !== "sessions"
         ? resolveDreamCollection(userId)
         : undefined;
-      const normalSearch = searchResolvedCollections(
+      const diaryOnly = dreamCollection && /\bwhat did you dream about\b/i.test(queryText);
+      const normalSearch = diaryOnly ? Promise.resolve({ results: [] }) : searchResolvedCollections(
         client,
         cfg,
         userId,
@@ -163,10 +164,11 @@ function createMemorySearchManager(
           : result.results.filter((item) => item.score >= minScore);
 
       // Both host string calls and plugin object calls use OpenClaw memory hits.
-      const memoryResults = filteredResults.map((item) => {
+      const memoryResults = filteredResults.flatMap((item) => {
         const meta = parseMetadataJson(item);
         const relPath = searchResultPath(item);
         const text = resolveSearchResultText(item, meta);
+        if (isDreamPrompt(text)) return [];
         returnedSearchPaths.set(relPath, text);
         return toMemorySearchResult(item, meta, text);
       });

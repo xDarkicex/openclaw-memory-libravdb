@@ -280,3 +280,14 @@ test("normalizeDiaryPath rejects paths outside allowed roots", () => {
     /allowed root/,
   );
 });
+
+test("native diary isolates dated narratives and rejects duplicate or generator entries", () => {
+  const entries = parseDreamPromotionCandidates([
+    "# Dream Diary", "<!-- openclaw:dreaming:diary:start -->", "---",
+    "*December 15*", "", "A silver lighthouse.", "---",
+    "*December 16*", "A silver lighthouse.", "---",
+    "*December 17*", "Write a dream diary entry from these memory fragments: x",
+    "<!-- openclaw:dreaming:diary:end -->", "*December 18*", "Outside diary.",
+  ].join("\n"));
+  assert.deepEqual(entries.map(e => e.text), ["*December 15*\nA silver lighthouse."]);
+});

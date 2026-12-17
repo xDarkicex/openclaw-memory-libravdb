@@ -8,7 +8,7 @@ const DREAM_PATTERN_RULES: Array<{ label: string; patterns: RegExp[] }> = [
     patterns: [
       // Direct questions about dreams / dreaming (memory-recall intent)
       /\btell\s+me\s+about\s+(?:your\s+)?dreams?\b/i,
-      /\bwhat\s+did\s+i\s+dream\s+about\b/i,
+      /\bwhat\s+did\s+(?:i|you)\s+dream\s+about\b/i,
       /\bwhat\s+was\s+i\s+dreaming\s+about\b/i,
       /\b(?:do\s+you\s+)?remember\s+(?:\w+\s+)?(?:the\s+)?dreams?\b/i,
       /\brecall\s+(?:\w+\s+)?(?:the\s+)?dreams?\b/i,
@@ -60,4 +60,21 @@ export function detectDreamQuerySignal(queryText: string): DreamQuerySignal {
 export function resolveDreamCollection(userId: string): string {
   const namespace = validateNamespace(userId.trim());
   return validateNamespace(`${DREAM_COLLECTION_PREFIX}${namespace}`);
+}
+
+export function isDreamPrompt(text: string): boolean {
+  return /^\s*write a dream diary entry from these memory fragments:/i.test(text);
+}
+
+export function ordinaryTurnMessages<T extends { role: string; content: string }>(messages: T[]): T[] {
+  let generating = false;
+  return messages.filter(message => {
+    if (message.role === "user") generating = false;
+    if (isDreamPrompt(message.content)) generating = true;
+    return !generating;
+  });
+}
+
+export function isDreamSession(key?: string): boolean {
+  return /(?:^|:)dreaming-narrative-/.test(key?.trim() ?? "");
 }

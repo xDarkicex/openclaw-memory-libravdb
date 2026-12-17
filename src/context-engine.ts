@@ -1,3 +1,4 @@
+import { isDreamPrompt, isDreamSession, ordinaryTurnMessages } from "./dream-routing.js";
 import { createHash, randomUUID } from "node:crypto";
 import { ContinuityCache } from "./continuity-cache.js";
 import { buildRulesContext } from "./rules.js";
@@ -2261,6 +2262,7 @@ export function buildContextEngineFactory(
     return m ? m[1] : undefined;
   }
   function isExcludedSession(sessionKey: string | undefined, sessionId?: string): boolean {
+    if (isDreamSession(sessionKey) || isDreamSession(sessionId)) return true;
     const key = sessionKey?.trim();
     if (!key) {
       // sessionKey is optional on these hooks; fall back to the sessionId
@@ -3111,6 +3113,7 @@ export function buildContextEngineFactory(
         sessionKey: args.sessionKey,
       });
       const message = normalizeKernelMessage(args.message);
+      if (isDreamPrompt(message.content)) return { ok: true };
       logger.info?.(
         `LibraVDB ingest sessionId=${sessionId} userId=${userId} ` +
         `role=${message.role} heartbeat=${args.isHeartbeat ?? false} ` +
@@ -3996,7 +3999,7 @@ export function buildContextEngineFactory(
           ])).digest("hex");
           return { ...message, id: `libravdb-ingest:${hash}` };
         }) : source;
-        const normalized = normalizeKernelMessages(identifiedSource, { retainOpenClawContext: true });
+        const normalized = ordinaryTurnMessages(normalizeKernelMessages(identifiedSource, { retainOpenClawContext: true }));
         return recoveryPending
           ? boundAfterTurnMessagesForIngest(normalized, logger, sessionId, sourceContentHashes)
           : normalized;
