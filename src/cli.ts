@@ -481,9 +481,10 @@ async function runSearch(
 
   try {
     const bridge = buildMemoryRuntimeBridge(runtime.getClient, cfg);
-    const { manager } = await bridge.getMemorySearchManager({
+    const { manager, error } = await bridge.getMemorySearchManager({
       agentId: opts?.agent,
     });
+    if (!manager) throw new Error(error ?? "LibraVDB memory is unavailable");
     const minScore = explicitMinScore ?? resolveDefaultSearchMinScore(manager.status(), cfg);
     const results = (await manager.search(
       {
@@ -539,7 +540,8 @@ async function runFlush(runtime: PluginRuntime, opts: CliOptionBag | undefined, 
 
   try {
     const client = await runtime.getClient();
-    await client.flushNamespace(scope.params);
+    const result = await client.flushNamespace(scope.params);
+    if (!result.ok) throw new Error("Daemon rejected the namespace flush");
     console.log(`Deleted durable memory namespace ${scope.displayName}.`);
   } catch (error) {
     logger.error(`LibraVDB flush failed: ${formatError(error)}`);

@@ -2,6 +2,7 @@ import type { ClientGetter } from "../plugin-runtime.js";
 import { formatError } from "../format-error.js";
 import type { LoggerLike } from "../types.js";
 import { consumeSubagentBudget } from "../context-engine.js";
+import { encodeRecordReference, type RoutedSearchResult } from "../record-reference.js";
 
 // ── Tool types ──
 
@@ -72,7 +73,7 @@ const MEMORY_DESCRIBE_SCHEMA = {
   properties: {
     summaryId: {
       type: "string",
-      description: "A summary ID (sum_xxx format) returned by libravdb_memory_search. Inspect metadata without expanding.",
+      description: "A summary reference from libravdb_memory_search or memory_grep. Copy its path/recordId to preserve the source tenant and session; bare sum_xxx IDs use the current tenant and selected session.",
     },
     sessionId: {
       type: "string",
@@ -89,11 +90,11 @@ const MEMORY_EXPAND_SCHEMA = {
     summaryIds: {
       type: "array",
       items: { type: "string" },
-      description: "Summary IDs (sum_xxx format) to expand. Use results from libravdb_memory_search or memory_describe.",
+      description: "Summary references to expand. Copy paths/recordIds from libravdb_memory_search or summary IDs from memory_grep/memory_describe to preserve their source tenant and session. Bare sum_xxx IDs use the current tenant and selected session.",
     },
     record_id: {
       type: "string",
-      description: "Record ID for causal graph traversal. Use exact IDs from libravdb_memory_search or libravdb_memory_get results.",
+      description: "Record reference for causal graph traversal. Copy recordId or path from libravdb_memory_search (or a connected edge's recordId) to retain its source tenant. Bare IDs use the current tenant.",
     },
     maxDepth: {
       type: "number",
@@ -275,7 +276,7 @@ export function createMemoryExpandTool(
       "Expand compacted summaries OR walk causal graph edges from ANY record. " +
       "Summary mode (summaryIds): walk the summary tree up to maxDepth levels. " +
       "Graph mode (record_id): walk causal edges (why_ids/how_ids/hop_targets) " +
-      "from a record ID. Use exact IDs from libravdb_memory_search or libravdb_memory_get results — " +
+      "from a record ID. Copy recordId or path from libravdb_memory_search to preserve the source tenant — " +
       "any ingested turn, memory, or summary has graph edges. " +
       "For large expansions, spawns a sub-agent. " +
       "Use memory_describe first to check if expansion is warranted.",
@@ -287,8 +288,27 @@ export function createMemoryExpandTool(
       const summaryIds: string[] = Array.isArray(rawIds) ? rawIds.filter((v): v is string => typeof v === "string" && v.trim().length > 0) : [];
 
       const maxDepth = readNum(params, "maxDepth", { integer: true, min: 0 }) ?? 1;
-      let maxTokens = readNum(params, "maxTokens", { integer: true }) ?? MAX_EXPAND_TOKENS;
+      let maxTokens = Math.min(MAX_EXPAND_TOKENS, readNum(params, "maxTokens", { integer: true }) ?? MAX_EXPAND_TOKENS);
       const sessionId = readStr(params, "sessionId") ?? getSessionId() ?? "";
+
+      if (!recordId && summaryIds.length === 0) throw new Error("memory_expand requires at least one summaryId or record_id");
+
+      // Both summary and graph expansion draw from the same subagent budget.
+      const expansionId = recordId ?? summaryIds[0] ?? "";
+      const sessionKey = getSessionKey();
+      if (sessionKey) {
+        const grantedTokens = consumeSubagentBudget(sessionKey, maxTokens);
+        if (grantedTokens === 0) {
+          return {
+            content: [{ type: "text", text: "[Subagent expansion budget exhausted. Narrow the query or request fewer summaries.]" }],
+            details: { summaryId: expansionId, depth: maxDepth, text: "", truncated: true, exceededBudget: true, parentCount: 0 },
+          };
+        }
+        if (grantedTokens > 0 && grantedTokens < maxTokens) {
+          logger.info?.(`subagent expansion budget clamped from ${maxTokens} to ${grantedTokens} tokens`);
+          maxTokens = grantedTokens;
+        }
+      }
 
       // Graph mode: walk causal edges from a record ID.
       if (recordId) {
@@ -311,6 +331,12 @@ export function createMemoryExpandTool(
           if (!text && resp.whyIds?.length) {
             text = `why_ids: ${resp.whyIds.join(", ")}\nhow_ids: ${resp.howIds?.join(", ") ?? "none"}\nhop_targets: ${resp.hopTargets?.join(", ") ?? "none"}`;
           }
+          if (text.length > maxTokens * 4) {
+            return {
+              content: [{ type: "text", text: `[Expansion exceeds ${maxTokens}-token budget. Narrow the graph with a lower maxDepth or a more specific record_id.]` }],
+              details: { summaryId: recordId, depth: maxDepth, text: "", truncated: true, exceededBudget: true, parentCount: connected.length },
+            };
+          }
           return {
             content: [{ type: "text", text: text || "(no graph edges found)" }],
             details: { summaryId: recordId, depth: maxDepth, text: text || "", truncated: false, exceededBudget: false, parentCount: connected.length, connected },
@@ -318,25 +344,6 @@ export function createMemoryExpandTool(
         } catch (error) {
           logger.warn?.(`memory_expand graph mode failed: ${formatError(error)}`);
           return { content: [{ type: "text", text: `Graph expansion failed: ${formatError(error)}` }], details: { summaryId: recordId, depth: maxDepth, text: "", truncated: false, exceededBudget: false, parentCount: 0 } };
-        }
-      }
-
-      if (summaryIds.length === 0) throw new Error("memory_expand requires at least one summaryId or record_id");
-
-      // Subagent budget gate: if this is a subagent, check remaining expansion budget.
-      const sessionKey = getSessionKey();
-      if (sessionKey) {
-        const grantedTokens = consumeSubagentBudget(sessionKey, maxTokens);
-        if (grantedTokens === 0) {
-          return {
-            content: [{ type: "text", text: "[Subagent expansion budget exhausted. Narrow the query or request fewer summaries.]" }],
-            details: { summaryId: summaryIds[0] ?? "", depth: maxDepth, text: "", truncated: true, exceededBudget: true, parentCount: 0 },
-          };
-        }
-        if (grantedTokens > 0 && grantedTokens < maxTokens) {
-          // Clamp to remaining budget.
-          logger.info?.(`subagent expansion budget clamped from ${maxTokens} to ${grantedTokens} tokens`);
-          maxTokens = grantedTokens;
         }
       }
 
@@ -383,7 +390,7 @@ export function createMemoryExpandTool(
         }
 
         const text = parts.join("\n\n");
-        const exceededBudget = totalChars > maxTokens * 4;
+        const exceededBudget = text.length > maxTokens * 4;
 
         if (exceededBudget) {
           return {
@@ -441,7 +448,7 @@ export function createMemoryGrepTool(
 
       const mode = (params.mode === "regex" ? "regex" : "text") as "regex" | "text";
       const scope = (params.scope === "messages" ? "messages" : params.scope === "summaries" ? "summaries" : "both") as "messages" | "summaries" | "both";
-      const limit = readNum(params, "limit", { integer: true }) ?? MAX_GREP_RESULTS;
+      const limit = Math.min(200, readNum(params, "limit", { integer: true }) ?? MAX_GREP_RESULTS);
       const sessionId = readStr(params, "sessionId") ?? getSessionId() ?? "";
 
       try {
@@ -450,6 +457,7 @@ export function createMemoryGrepTool(
         const turns: MemoryGrepDetails["turns"] = [];
         let totalChars = 0;
         let totalMatches = 0;
+        let truncated = false;
 
         if (scope === "summaries" || scope === "both") {
           const searchK = Math.min(limit * 3, 200);
@@ -459,8 +467,11 @@ export function createMemoryGrepTool(
             k: searchK,
           });
           for (const r of (summaryResults.results ?? [])) {
-            if (summaries.length >= limit || totalChars >= MAX_GREP_CHARS) break;
             if (!safeMatch(r.text, pattern, mode)) continue;
+            if (totalMatches >= limit || totalChars >= MAX_GREP_CHARS) {
+              truncated = true;
+              break;
+            }
             totalMatches++;
             let evictionCue: string | undefined;
             if (r.metadataJson && r.metadataJson.length > 0) {
@@ -471,33 +482,47 @@ export function createMemoryGrepTool(
               } catch { /* best-effort */ }
             }
             const snippet = truncateSnippet(r.text);
-            summaries.push({ summaryId: r.id, snippet, score: r.score, evictionCue });
+            const tenant = (r as RoutedSearchResult).sourceTenant;
+            const summaryId = tenant === undefined ? r.id : encodeRecordReference(tenant, `session_summary:${sessionId}`, r.id);
+            summaries.push({ summaryId, snippet, score: r.score, evictionCue });
             totalChars += snippet.length;
           }
         }
 
-        if (scope === "messages" || scope === "both") {
+        if ((scope === "messages" || scope === "both") && sessionId) {
           const searchK = Math.min(limit * 3, 200);
-          const turnResults = await client.searchText({
-            collection: `session_raw:${sessionId}`,
-            text: pattern,
-            k: searchK,
-          });
-          for (const r of (turnResults.results ?? [])) {
-            if (turns.length >= limit || totalChars >= MAX_GREP_CHARS) break;
-            if (!safeMatch(r.text, pattern, mode)) continue;
-            totalMatches++;
-            const snippet = truncateSnippet(r.text);
-            let role = "unknown";
-            if (r.metadataJson && r.metadataJson.length > 0) {
-              try {
-                const decoder = new TextDecoder();
-                const meta = JSON.parse(decoder.decode(r.metadataJson)) as Record<string, unknown>;
-                role = typeof meta.role === "string" ? meta.role : "unknown";
-              } catch { /* best-effort */ }
+          const matchingTurns = new Map<string, MemoryGrepDetails["turns"][number]>();
+          // Normal session recall uses session:<id>; older raw turns may also
+          // exist in session_raw:<id>. Search independently to preserve both
+          // candidate pools, then budget unique exact matches.
+          for (const collection of [`session_raw:${sessionId}`, `session:${sessionId}`]) {
+            const turnResults = await client.searchText({ collection, text: pattern, k: searchK });
+            for (const r of (turnResults.results ?? [])) {
+              if (!safeMatch(r.text, pattern, mode)) continue;
+              const previous = matchingTurns.get(r.id);
+              if (previous && previous.score >= r.score) continue;
+              let role = "unknown";
+              if (r.metadataJson && r.metadataJson.length > 0) {
+                try {
+                  const meta: unknown = JSON.parse(new TextDecoder().decode(r.metadataJson));
+                  if (meta && typeof meta === "object" && !Array.isArray(meta) && "role" in meta && typeof meta.role === "string") {
+                    role = meta.role;
+                  }
+                } catch { /* best-effort */ }
+              }
+              const tenant = (r as RoutedSearchResult).sourceTenant;
+              const turnId = tenant === undefined ? r.id : encodeRecordReference(tenant, collection, r.id);
+              matchingTurns.set(r.id, { turnId, snippet: truncateSnippet(r.text), role, score: r.score });
             }
-            turns.push({ turnId: r.id, snippet, role, score: r.score });
-            totalChars += snippet.length;
+          }
+          for (const turn of [...matchingTurns.values()].sort((a, b) => b.score - a.score)) {
+            if (totalMatches >= limit || totalChars >= MAX_GREP_CHARS) {
+              truncated = true;
+              break;
+            }
+            totalMatches++;
+            turns.push(turn);
+            totalChars += turn.snippet.length;
           }
         }
 
@@ -507,7 +532,7 @@ export function createMemoryGrepTool(
           totalMatches,
           summaries,
           turns,
-          truncated: totalChars >= MAX_GREP_CHARS,
+          truncated,
         });
       } catch (error) {
         logger.warn?.(`memory_grep failed: ${formatError(error)}`);
