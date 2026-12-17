@@ -6,6 +6,7 @@ import * as crypto from "node:crypto";
 import * as os from "node:os";
 
 export interface TurnEntry {
+  seedParentHash?: string;
   index: number;
   role: string;
   contentHash: string;
@@ -222,7 +223,7 @@ export class TurnManifestStore {
   }
 
   public verifyChain(manifest: TurnManifest): boolean {
-    let currentHash = "0000000000000000000000000000000000000000000000000000000000000000";
+    let currentHash = manifest.turns[0]?.seedParentHash ?? "0000000000000000000000000000000000000000000000000000000000000000";
 
     for (const turn of manifest.turns) {
       const expectedHash = this.hashString(`${turn.index}${turn.role}${turn.contentHash}${currentHash}`);

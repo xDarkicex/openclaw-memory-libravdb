@@ -4997,3 +4997,31 @@ test("projection coverage preserves gaps, partial and live tool turns across cac
     client.assembleResponse = { messages: [], estimatedTokens: 15000, systemPromptAddition: "" };
   }
 });
+
+test("cursorless seed persists the daemon offset and disabled compaction budget", async () => {
+  const client = new FakeClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "u", compactSessionTokenBudget: 0 });
+  const sessionId = "seed-offset-" + process.pid;
+  const seedParentHash = "a".repeat(64);
+  const content = "new question";
+  const manifestTailHash = manifestStore.hashString("9user" + manifestStore.hashString(content) + seedParentHash);
+  client.afterTurnResponses = [{ seedParentHash, cursor: { lastProcessedIndex: 9, sessionVersion: 1, manifestTailHash } }];
+  await engine.afterTurn({sessionId, messages:[makeMessage("user",content)]});
+  await flushIngestion(engine);
+  const manifest = manifestStore.load(sessionId);
+  assert.equal(manifest.turns[0]?.index, 9);
+  assert.equal(manifest.tailHash, manifestTailHash);
+  assert.ok(manifestStore.verifyChain(manifest));
+  assert.equal(client.calls.find(c => c.method === "afterTurnKernel")?.params.compactSessionTokenBudget, 0);
+});
+
+test("injection budget preserves complete compacted history before optional text", async () => {
+  const client = new FakeClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId:"u",tokenBudgetMax:40 });
+  const block = "<compacted_session_context>history</compacted_session_context>";
+  client.assembleResponse = {messages:[],estimatedTokens:500,systemPromptAddition:"optional ".repeat(120)+block};
+  const live = makeMessage("user","live question");
+  const result = await engine.assemble({sessionId:"whole-block",tokenBudget:9000,messages:[live]});
+  assert.ok(result.systemPromptAddition.includes(block));
+  assert.equal(result.messages.at(-1),live);
+});

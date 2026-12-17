@@ -150,3 +150,13 @@ test("all failed reads report the first configured error regardless of completio
   client.setReadTenants(["first","second"]);
   await assert.rejects(client.searchTextCollections({}), /first/);
 });
+
+test("Unicode injection budget uses the daemon script ratios", () => {
+  for (const [source, ratio] of [["日本語",1.6],["שלום",2.5]] as const) {
+    const result = predict(180,source.repeat(150));
+    assert.ok(result);
+    assert.equal(result.tokens,Math.ceil(result.text.length / ratio));
+    assert.ok(result.tokens <= 180);
+    assert.ok(result.text.endsWith("</predictive_context>"));
+  }
+});

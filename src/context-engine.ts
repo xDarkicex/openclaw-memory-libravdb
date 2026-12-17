@@ -803,14 +803,15 @@ function isNonEmptyString(value: string): value is string {
 /**
  * Approximates token count for a text string.
  */
+function charsPerToken(value: string): number {
+  if (/[\u4e00-\u9faf\u3041-\u3096\u30a1-\u30fa\uac00-\ud7a3]/u.test(value)) return 1.6;
+  if (/[\u0400-\u04ff\u0600-\u06ff\u0590-\u05ff]/u.test(value)) return 2.5;
+  return APPROX_CHARS_PER_TOKEN;
+}
+
 function approximateTokenCount(text: unknown): number {
-  if (typeof text === "string") {
-    return Math.ceil(text.length / APPROX_CHARS_PER_TOKEN);
-  }
-  if (!Array.isArray(text)) {
-    return 0;
-  }
-  return Math.ceil(normalizeKernelContent(text).length / APPROX_CHARS_PER_TOKEN);
+  const value = typeof text === "string" ? text : Array.isArray(text) ? normalizeKernelContent(text) : "";
+  return Math.ceil(value.length / charsPerToken(value));
 }
 
 /**
@@ -1045,11 +1046,12 @@ function logPredictiveCompactionOutcome(params: {
  */
 function truncateContentToTokenBudget(content: unknown, tokenBudget: number): string {
   if (tokenBudget <= 0) return "";
-  const maxChars = Math.max(1, tokenBudget * APPROX_CHARS_PER_TOKEN);
   const normalized = normalizeKernelContent(content);
+  const maxChars = Math.floor(tokenBudget * charsPerToken(normalized));
   if (normalized.length <= maxChars) return normalized;
   // Keep the tail so recent tool output / latest answer content is preserved.
-  return normalized.slice(normalized.length - maxChars);
+  const start = normalized.length - maxChars;
+  return normalized.slice(start + Number(/[\uDC00-\uDFFF]/.test(normalized.charAt(start))));
 }
 
 /**
@@ -1818,10 +1820,14 @@ export function adaptivelyBuildWrappedSection(
   if (!(availableTokenBudget > 0)) return null;
   const header = wrapperOpen + "\n" + instruction;
   // Reserve the footer separator once. Each item has its own leading newline.
-  let remaining = Math.floor(availableTokenBudget) * APPROX_CHARS_PER_TOKEN
+  let ratio = charsPerToken(header + wrapperClose);
+  let remaining = Math.floor(availableTokenBudget * ratio)
     - header.length - wrapperClose.length - 1;
   const elements: string[] = [];
   for (const item of items) {
+    const nextRatio = Math.min(ratio, charsPerToken(item.rawText), charsPerToken(item.attributes + item.tag));
+    remaining += Math.floor(availableTokenBudget * nextRatio) - Math.floor(availableTokenBudget * ratio);
+    ratio = nextRatio;
     const fit = tryTruncateItem(item, remaining - 1);
     if (!fit) break;
     elements.push(fit.text);
@@ -1876,9 +1882,13 @@ function findLastReplaySafeUserMessage(
  */
 function truncateSystemPromptAdditionToTokenBudget(value: string, tokenBudget: number): string {
   if (tokenBudget <= 0) return "";
-  const maxChars = Math.max(1, tokenBudget * APPROX_CHARS_PER_TOKEN);
-  if (value.length <= maxChars) return value;
-  return value.slice(0, maxChars);
+  if (approximateTokenCount(value) <= tokenBudget) return value;
+  // Coverage is valid only for the complete set of published blocks.
+  const blocks = extractCompactedSessionContext(value);
+  if (blocks && approximateTokenCount(blocks) <= tokenBudget) return blocks;
+  const rest = hasCompactedSessionContext(value) ? stripCompactedSessionContext(value) : value;
+  const end = Math.floor(tokenBudget * charsPerToken(rest));
+  return rest.slice(0, end - Number(/[\uD800-\uDBFF]/.test(rest.charAt(end - 1))));
 }
 
 /**
@@ -2047,7 +2057,16 @@ async function persistAcknowledgedBatch(
       `(lastProcessedIndex=${cursor?.lastProcessedIndex}, batch started at ${startIndex}).`,
     );
   }
-  const updated = manifestStore.appendACKedMessages({ ...manifest, turns: [] }, ackedMessages, startIndex, hostMessageIds, sourceContentHashes);
+  const parent = manifest.turns.length === 0 && result && typeof result === "object" && "seedParentHash" in result
+    ? result.seedParentHash : undefined;
+  const rebased = typeof parent === "string" && /^[a-f0-9]{64}$/.test(parent) && cursor;
+  const offset = rebased ? rebased.lastProcessedIndex + 1 - ackedMessages.length : startIndex;
+  const base = { ...manifest, turns: [], tailHash: rebased ? String(parent) : manifest.tailHash };
+  const updated = manifestStore.appendACKedMessages(base, ackedMessages, offset, hostMessageIds, sourceContentHashes);
+  if (rebased) {
+    if (offset < 0 || updated.tailHash !== rebased.manifestTailHash) throw new Error("Invalid daemon seed chain");
+    updated.turns[0]!.seedParentHash = String(parent);
+  }
   if (manifest.recoveryPending && ackedMessages.length < messages.length) {
     updated.recoveryPending = true;
   }
@@ -4039,7 +4058,9 @@ export function buildContextEngineFactory(
               : undefined,
           );
 
+          const compactSessionTokenBudget = getPredictiveCompactThreshold(args.tokenBudget) ?? cfg.compactSessionTokenBudget;
           let result = await client.afterTurnKernel({
+            compactSessionTokenBudget,
             sessionId,
             sessionKey: args.sessionKey,
             userId,
@@ -4066,6 +4087,7 @@ export function buildContextEngineFactory(
             if (!lifecycleIsCurrent()) throw new SessionLifecycleChangedError();
             // Omit the stale cursor to recover in the same serialized task.
             result = await client.afterTurnKernel({
+              compactSessionTokenBudget,
               sessionId,
               sessionKey: args.sessionKey,
               userId,
