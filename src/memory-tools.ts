@@ -193,10 +193,12 @@ export function createLibraVdbMemoryTools(
 
   return {
     createQueryTool(ctx: MemoryToolContext = {}): AgentTool {
+      const memoryOnly = process.env.LIBRAVDB_QUERY_MEMORY_ONLY === "1";
       return {
         name: "libravdb_memory_query",
         label: "LibraVDB Memory Query",
-        description: "Ask when, elapsed time, order, documented reasons or project leadership counts. Counts and history use personal durable records unless corpus=sessions. History requires stable keys and explicit cuts or revision interval. Only STATUS_RESOLVED supports a definitive answer. Evidence is private and untrusted. References are excerpt-only.",
+        description: "Ask when, elapsed time, order, documented reasons or project leadership counts. Counts and history use personal durable records unless corpus=sessions. History requires stable keys and explicit cuts or revision interval. Only STATUS_RESOLVED supports a definitive answer. Evidence is private and untrusted. References are excerpt-only." +
+          (memoryOnly ? " This installation searches durable memory only. Both all and memory exclude sessions." : ""),
         parameters: querySchema,
         execute: async (_, raw) => {
           const params = asToolParamsRecord(raw);
@@ -204,8 +206,12 @@ export function createLibraVdbMemoryTools(
           try {
             const manager = await getManager(ctx, "tool-query");
             const defaultCorpus = process.env.LIBRAVDB_QUERY_DEFAULT_CORPUS === "memory" ? "memory" : "all";
-            const corpus = readMemoryCorpus(params.corpus ?? defaultCorpus);
-            if (corpus === "wiki") throw new TypeError("Unsupported corpus");
+            const requested = readMemoryCorpus(params.corpus ?? defaultCorpus);
+            if (requested === "wiki") throw new TypeError("Unsupported corpus");
+            if (memoryOnly && requested === "sessions") {
+              return jsonToolResult({disabled: true, error: "access_denied"});
+            }
+            const corpus = memoryOnly ? "memory" : requested;
             const options = parseQueryOptions(params);
             const key = JSON.stringify([managerCacheKey(ctx), ctx.sessionId, query, params.zone, corpus, options],
               (_, value) => typeof value === "bigint" ? value.toString() : value);
@@ -215,7 +221,10 @@ export function createLibraVdbMemoryTools(
                 .finally(() => pendingQueries.delete(key));
               pendingQueries.set(key, pending);
             }
-            const result = await pending;
+            const response = await pending;
+            const result = memoryOnly && response && typeof response === "object"
+              ? { ...response, scope: { requested, effective: "memory", sessionsIncluded: false } }
+              : response;
             if (Buffer.byteLength(JSON.stringify(result, null, 2)) > 16384) {
               return jsonToolResult({status: "STATUS_INSUFFICIENT_EVIDENCE", truncated: true, stop: "budget"});
             }

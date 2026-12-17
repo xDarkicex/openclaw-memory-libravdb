@@ -52,3 +52,30 @@ test("query defaults to primary durable memory even with an active session", asy
   await tools.createQueryTool({agentId:"main",sessionId:"s1"}).execute("q", {query:"When did I move?"});
   assert.deepEqual(observed, [true, ["user:mq", "global"]]);
 });
+
+test("memory-only gateway scopes explicit all and never substitutes memory for sessions", async t => {
+  const previous = process.env.LIBRAVDB_QUERY_MEMORY_ONLY;
+  t.after(() => {
+    if (previous === undefined) delete process.env.LIBRAVDB_QUERY_MEMORY_ONLY;
+    else process.env.LIBRAVDB_QUERY_MEMORY_ONLY = previous;
+  });
+  process.env.LIBRAVDB_QUERY_MEMORY_ONLY = "1";
+  const calls: string[][] = [];
+  const tools = createLibraVdbMemoryTools(async () => ({
+    async status() { return {ok:true}; },
+    async queryMemory(_: string, collections: string[]) {
+      calls.push(collections);
+      return {status:"STATUS_INSUFFICIENT_EVIDENCE"};
+    },
+  }) as never, {userId:"mq"} as PluginConfig, console);
+  const tool = tools.createQueryTool({agentId:"main",sessionId:"s1"});
+  const ask = (corpus: string) => tool.execute("q", {
+    corpus, operation:"when", query:"When did we first discuss the wealth tax?",
+  });
+  assert.deepEqual((await ask("all")).details, {
+    status:"STATUS_INSUFFICIENT_EVIDENCE",
+    scope:{requested:"all",effective:"memory",sessionsIncluded:false},
+  });
+  assert.deepEqual((await ask("sessions")).details, {disabled:true,error:"access_denied"});
+  assert.deepEqual(calls, [["user:mq","global"]]);
+});
