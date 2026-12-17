@@ -70,6 +70,25 @@ import type {
   GetUserCardResponse,
 } from "@xdarkicex/libravdb-contracts";
 
+export interface QueryOptions {
+  referenceTime?: string;
+  operation?: string;
+  operands?: Record<string, string>;
+  unit?: string;
+  domain?: string;
+  predicate?: string;
+  maxEvidence?: number;
+  maxRounds?: number;
+  kind?: string;
+  signals?: string[];
+  constraints?: Array<{op: string; left: string; right: string}>;
+  history?: {keys: string[]; left?: QueryCut; right?: QueryCut; from?: string; until?: string};
+}
+export interface QueryCut {
+  knowledge?: {case: "knownLsn"; value: bigint} | {case: "knownAt"; value: string};
+  validAt?: string;
+}
+
 export interface LibravDBClientOptions {
   endpoint?: string;
   secret?: string;
@@ -475,6 +494,21 @@ export class LibravDBClient {
   }
 
   // ── Search / query ───────────────────────────────────────────────
+
+  async queryMemory(query: string, collections: string[], zone?: string, options: QueryOptions = {}) {
+    this.guardOpen();
+    if (!collections.length || this.readTenants.some(t => t !== this.tenantKey)) {
+      throw new Error("Temporal query requires a single authorized scope.");
+    }
+    // The released contracts may predate this optional RPC.
+    const client = this.client as typeof this.client & {
+      queryMemory?: (request: {query: string; collections: string[]; zone?: string}) =>
+        Promise<{toJson(): unknown}>;
+    };
+    if (!client.queryMemory) throw new Error("Temporal query unavailable.");
+    const response = await client.queryMemory({...options, query, collections, ...(zone ? {zone} : {})});
+    return response.toJson();
+  }
 
   async searchText(req: PartialMessage<SearchTextRequest>): Promise<SearchTextResponse> {
     this.guardOpen();

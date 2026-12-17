@@ -62,6 +62,22 @@ class FakeRpc {
   }
 }
 
+test("temporal query derives scope and preserves a zero duration", async () => {
+  const calls: string[][] = [];
+  const rpc = Object.assign(new FakeRpc(), {
+    async queryMemory(_query: string, collections: string[]) {
+      calls.push(collections);
+      return {status: "STATUS_RESOLVED", duration: "0"};
+    },
+  });
+  const tools = createLibraVdbMemoryTools(async () => rpc as never, {userId: "u1"} as PluginConfig, silentLogger);
+  const result = await tools.createQueryTool({sessionId: "s1"}).execute("call", {
+    query: "How long between I moved and I started?", collections: ["user:other"],
+  });
+  assert.deepEqual(calls, [["session:s1", "user:u1", "global"]]);
+  assert.deepEqual(result.details, {status: "STATUS_RESOLVED", duration: "0"});
+});
+
 class CorpusPriorityRpc extends FakeRpc {
   override async searchTextCollections(params: Record<string, unknown>) {
     this.calls.push({ method: "searchTextCollections", params });

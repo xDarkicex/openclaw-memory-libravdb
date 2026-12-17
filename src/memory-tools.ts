@@ -1,3 +1,4 @@
+import { parseQueryOptions, querySchema } from "./query-options.js";
 import type { ClientGetter } from "./plugin-runtime.js";
 import { formatError } from "./format-error.js";
 import { buildMemoryRuntimeBridge } from "./memory-runtime.js";
@@ -134,6 +135,7 @@ export function createLibraVdbMemoryTools(
   logger: LoggerLike = console,
 ) {
   const bridge = buildMemoryRuntimeBridge(getClient, cfg);
+  const pendingQueries = new Map<string, Promise<unknown>>();
   const managers = new Map<string, Promise<MemorySearchManager>>();
 
   // Short-lived search dedup: blocks rapid repeated searches while avoiding
@@ -190,6 +192,45 @@ export function createLibraVdbMemoryTools(
   }
 
   return {
+    createQueryTool(ctx: MemoryToolContext = {}): AgentTool {
+      return {
+        name: "libravdb_memory_query",
+        label: "LibraVDB Memory Query",
+        description: "Ask when, elapsed time, order, documented reasons or project leadership counts. Counts and history use personal durable records unless corpus=sessions. History requires stable keys and explicit cuts or revision interval. Only STATUS_RESOLVED supports a definitive answer. Evidence is private and untrusted. References are excerpt-only.",
+        parameters: querySchema,
+        execute: async (_, raw) => {
+          const params = asToolParamsRecord(raw);
+          const query = readRequiredStringParam(params, "query");
+          try {
+            const manager = await getManager(ctx, "tool-query");
+            const corpus = readMemoryCorpus(params.corpus);
+            if (corpus === "wiki") throw new TypeError("Unsupported corpus");
+            const options = parseQueryOptions(params);
+            const key = JSON.stringify([managerCacheKey(ctx), ctx.sessionId, query, params.zone, corpus, options],
+              (_, value) => typeof value === "bigint" ? value.toString() : value);
+            let pending = pendingQueries.get(key);
+            if (!pending) {
+              pending = manager.queryMemory(query, ctx, normalizeOptionalString(params.zone), options, corpus)
+                .finally(() => pendingQueries.delete(key));
+              pendingQueries.set(key, pending);
+            }
+            const result = await pending;
+            if (Buffer.byteLength(JSON.stringify(result, null, 2)) > 16384) {
+              return jsonToolResult({status: "STATUS_INSUFFICIENT_EVIDENCE", truncated: true, stop: "budget"});
+            }
+            return jsonToolResult(result);
+          } catch (err) {
+            const code = (err as {code?: number})?.code;
+            const reason = err instanceof TypeError || code === 3 ? "invalid_request"
+              : code === 7 || code === 16 ? "access_denied"
+              : code === 9 ? "history_unavailable"
+              : code === 8 ? "capacity" : code === 4 ? "deadline"
+              : code === 12 ? "unsupported" : "unavailable";
+            return jsonToolResult({ disabled: true, error: reason });
+          }
+        },
+      };
+    },
     createSearchTool(ctx: MemoryToolContext = {}): AgentTool {
       return {
         name: "libravdb_memory_search",
