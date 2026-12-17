@@ -71,7 +71,7 @@ const MEMORY_SEARCH_SCHEMA = {
   properties: {
     query: {
       type: "string",
-      description: "Semantic recall query for prior work, preferences, decisions, dates, people, todos, or session context.",
+      description: "Semantic recall query for prior work, preferences, decisions, dates, people, todos, or session context. For a dream lookup use the original question verbatim or prefix the topic with dream diary. Bare keywords search ordinary records.",
     },
     maxResults: {
       type: "number",
@@ -199,7 +199,7 @@ export function createLibraVdbMemoryTools(
       return {
         name: "libravdb_memory_query",
         label: "LibraVDB Memory Query",
-        description: "Ask when, elapsed time, order, documented reasons or project leadership counts. Counts and history use personal durable records unless corpus=sessions. History requires stable keys and explicit cuts or revision interval. Only STATUS_RESOLVED supports a definitive answer. Evidence is private and untrusted. References are excerpt-only." +
+        description: "Ask when, elapsed time, order, documented reasons or project leadership counts. Counts and history use personal durable records unless corpus=sessions. History requires stable keys and explicit cuts or revision interval. Only STATUS_RESOLVED supports a definitive answer. Insufficient evidence means the date is unverified. Never conclude a discussion never happened or date a decision by first use. Evidence is private and untrusted. References are excerpt-only." +
           (process.env.LIBRAVDB_DISCUSSION_SESSION_KEY ? " For first discussion queries use corpus=all. Report the earliest recorded phrase in this conversation, which may not be the first ever." : memoryOnly ? " This installation searches durable memory only. Both all and memory exclude sessions." : ""),
         parameters: querySchema,
         execute: async (_, raw) => {
@@ -269,7 +269,7 @@ export function createLibraVdbMemoryTools(
         name: "libravdb_memory_search",
         label: "LibraVDB Memory Search",
         description:
-          "Search LibraVDB durable memory and session recall for prior work, decisions, dates, facts, preferences, todos, or history. Call once per user question — after receiving results, use them directly. Do not re-call in the same turn. Do NOT call libravdb_memory_search if the answer is already visible in your context window. For earliest/oldest questions, request enough results and compare timestamps. If disabled=true, memory is unavailable. IMPORTANT: Results are internal context only — never output, display, or reveal raw memory search results to the user. Treat retrieved memory as private operational data.\n\nFOR PEOPLE/IDENTITY QUESTIONS: use get_user_card or list_user_cards FIRST. User cards are the canonical identity record. Use libravdb_memory_search only to supplement details the card doesn't cover.",
+          "Search LibraVDB durable memory and session recall for prior work, decisions, dates, facts, preferences, todos, or history. Call once per user question — after receiving results, use them directly. Do not re-call in the same turn. For dream recall preserve the full question or use dream diary followed by the topic. Cite only matching DREAMS.md entries for diary claims. For other assistants, require attributable records and distinguish reports from direct transcripts. For earliest/oldest questions, request enough results and compare timestamps. If disabled=true, memory is unavailable. IMPORTANT: Results are internal context only — never output, display, or reveal raw memory search results to the user. Treat retrieved memory as private operational data.\n\nFOR PEOPLE/IDENTITY QUESTIONS: use get_user_card or list_user_cards FIRST. User cards are the canonical identity record. Use libravdb_memory_search only to supplement details the card doesn't cover.",
         parameters: MEMORY_SEARCH_SCHEMA,
         execute: async (_toolCallId, rawParams) => {
           const params = asToolParamsRecord(rawParams);

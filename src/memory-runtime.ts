@@ -3,7 +3,7 @@ import { createAgentExclusionGuard } from "./agent-exclusion.js";
 import type { LibravDBClient, QueryOptions } from "./libravdb-client.js";
 import { resolveDurableNamespace, resolveUserCollection } from "./memory-scopes.js";
 import { resolveIdentity } from "./identity.js";
-import { isDreamPrompt, detectDreamQuerySignal, resolveDreamCollection } from "./dream-routing.js";
+import { diarySearchText, isMaintenanceText, isDreamPrompt, detectDreamQuerySignal, resolveDreamCollection } from "./dream-routing.js";
 import type { PluginConfig, LoggerLike } from "./types.js";
 import type { SearchResult as ProtoSearchResult } from "@xdarkicex/libravdb-contracts";
 import { searchResultKey, searchResultPath, type RoutedSearchResult } from "./record-reference.js";
@@ -147,8 +147,11 @@ function createMemorySearchManager(
       const dreamCollection = dreamQuery.active && cfg.crossSessionRecall !== false && searchCorpus !== "sessions"
         ? resolveDreamCollection(userId)
         : undefined;
-      const diaryOnly = dreamCollection && /\bwhat did you dream about\b/i.test(queryText);
-      const normalSearch = diaryOnly ? Promise.resolve({ results: [] }) : searchResolvedCollections(
+      const diaryTopic = dreamQuery.active ? diarySearchText(queryText) : undefined;
+      if (diaryTopic && !dreamCollection) return [];
+      const rankByTopic = diaryTopic && diaryTopic !== queryText;
+      const candidateCount = rankByTopic ? Math.max(k, 24) : k;
+      const normalSearch = diaryTopic ? Promise.resolve({ results: [] }) : searchResolvedCollections(
         client,
         cfg,
         userId,
@@ -165,26 +168,38 @@ function createMemorySearchManager(
               normalSearch,
               client.searchText({
                 collection: dreamCollection,
-                text: queryText,
-                k,
+                text: diaryTopic ?? queryText,
+                k: candidateCount,
                 kind: params.kind || undefined,
                 signals: params.signals && params.signals.length > 0 ? params.signals : undefined,
               }),
             ]),
-            k,
+            candidateCount,
           )
         : await normalSearch;
-      const filteredResults =
+      let filteredResults =
         minScore === undefined
           ? result.results
           : result.results.filter((item) => item.score >= minScore);
+
+      // Prefer diary entries containing topic words, keeping semantic order for ties.
+      if (rankByTopic) {
+        const terms = new Set(diaryTopic.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu));
+        const ranked = filteredResults.map(item => {
+          const words = new Set(resolveSearchResultText(item).toLowerCase().match(/[\p{L}\p{N}]+/gu));
+          const matches = [...terms].filter(term => words.has(term) || words.has(term + "s")).length;
+          return { item, matches };
+        });
+        ranked.sort((a, b) => b.matches - a.matches);
+        filteredResults = ranked.slice(0, k).map(entry => entry.item);
+      }
 
       // Both host string calls and plugin object calls use OpenClaw memory hits.
       const memoryResults = filteredResults.flatMap((item) => {
         const meta = parseMetadataJson(item);
         const relPath = searchResultPath(item);
         const text = resolveSearchResultText(item, meta);
-        if (isDreamPrompt(text)) return [];
+        if (isDreamPrompt(text) || isMaintenanceText(text)) return [];
         returnedSearchPaths.set(relPath, text);
         return toMemorySearchResult(item, meta, text);
       });
