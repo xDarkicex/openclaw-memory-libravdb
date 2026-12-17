@@ -5150,3 +5150,65 @@ test("injection budget preserves complete compacted history before optional text
   assert.ok(result.systemPromptAddition.includes(block));
   assert.equal(result.messages.at(-1),live);
 });
+
+test("projection deduplicates decoded facts across lanes before counting the host limit", async () => {
+  class Predictions extends FakeClient {
+    async beforeTurnKernel() {
+      return { predictions: [{ text: "alpha & beta" }, { text: "gamma" }, { text: "delta" }, { text: "excluded" }] };
+    }
+  }
+  const client = new Predictions();
+  client.assembleResponse.systemPromptAddition = "<memory_fact>alpha &amp; beta</memory_fact>";
+  client.afterTurnResponse = { ok: true, turnCount: 1, predictions: [
+    { id: "a", text: "alpha & beta", reason: "continuity" },
+    { id: "b", text: "gamma", reason: "continuity" },
+  ] };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user", beforeTurnMaxMemories: 1 });
+  const args = { sessionId: "predictive-dedup", sessionKey: "sk1", messages: [makeMessage("user", "continue")] };
+  await engine.afterTurn(args);
+  const { systemPromptAddition: prompt } = await engine.assemble({ ...args, prompt: "continue", tokenBudget: 4000 });
+  assert.equal(prompt.match(/alpha/g)?.length, 1, prompt);
+  assert.equal(prompt.match(/gamma/g)?.length, 1, prompt);
+  assert.ok(prompt.includes("<memory_item>delta</memory_item>"), prompt);
+  assert.ok(!prompt.includes("excluded"));
+});
+
+test("small injection ceilings cannot split a predictive wrapper", async () => {
+  const client = new FakeClient();
+  client.afterTurnResponse = { ok: true, turnCount: 1, predictions: [
+    { id: "long", text: "a & b ".repeat(500), reason: "continuity" },
+  ] };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user", tokenBudgetMax: 100 });
+  const args = { sessionId: "prediction-cap", sessionKey: "sk1", messages: [makeMessage("user", "continue")] };
+  await engine.afterTurn(args);
+  const { systemPromptAddition: prompt } = await engine.assemble({ ...args, prompt: "continue", tokenBudget: 4000 });
+  assert.ok(prompt.length <= 400, prompt);
+  assert.equal(prompt.includes("<predictive_context>"), prompt.includes("</predictive_context>"));
+  assert.equal(prompt.includes("<predicted_context_item>"), prompt.includes("</predicted_context_item>"));
+});
+
+test("versioned shadow predictions require live validation and carry no text to BeforeTurn", async () => {
+  let witnesses: Array<Record<string, unknown>> = [];
+  class ValidatingClient extends FakeClient {
+    async beforeTurnKernel(params: Record<string, unknown>) {
+      witnesses = params.pendingPredictions as typeof witnesses;
+      return { predictions: [], validatedPredictionIndices: [1, 2] };
+    }
+  }
+  const client = new ValidatingClient();
+  const predictions = ["wrong topic", "verified target", "expired target"].map((text, i) => ({
+    id: String(i), text, reason: "shadow", sourceKind: "shadow", horizon: 1,
+    collection: "user:fixed-user", recordVersion: 3n, sourceGeneration: 7n,
+    expiresAtMs: BigInt(Date.now() + (i === 2 ? -1 : 10000)),
+  }));
+  client.afterTurnResponse = { ok: true, turnCount: 1, predictions };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  const args = { sessionId: "validation", sessionKey: "sk1", messages: [makeMessage("user", "database constraints")] };
+  await engine.afterTurn(args);
+  const { systemPromptAddition: prompt } = await engine.assemble({ ...args, prompt: "database constraints", tokenBudget: 4000 });
+  assert.equal(witnesses.length, 3);
+  assert.equal(witnesses[1]?.recordVersion, 3n);
+  assert.ok(!("text" in witnesses[1]!));
+  assert.ok(prompt.includes("verified target"), prompt);
+  assert.ok(!prompt.includes("wrong topic") && !prompt.includes("expired target"));
+});

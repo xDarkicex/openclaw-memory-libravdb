@@ -543,3 +543,19 @@ test("direct diary topic matches outrank generic entries before applying the res
   assert.ok(Array.isArray(hits));
   assert.deepEqual(hits.map(hit => hit.snippet), ["a swarm of locusts"]);
 });
+
+test("only the first nonempty read of a returned result reports use", async () => {
+  const reads: string[] = [];
+  const rpc = Object.assign(new FakeRpc(), {
+    async observeMemoryRead(path: string) { reads.push(path); },
+  });
+  const bridge = buildMemoryRuntimeBridge(async () => rpc as never, {});
+  const { manager } = await bridge.getMemorySearchManager();
+  assert.ok(manager);
+  const results = await manager.search({ query: "find prior context", userId: "u1" }) as Array<{ path: string }>;
+  const relPath = results[0]!.path;
+  assert.equal(reads.length, 0);
+  await manager.readFile({ relPath });
+  await manager.readFile({ relPath });
+  assert.deepEqual(reads, [relPath]);
+});

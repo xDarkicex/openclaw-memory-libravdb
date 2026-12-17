@@ -72,7 +72,7 @@ function createMemorySearchManager(
 ) {
   let cachedStatus = initialStatus;
   let cachedIdentityUserId: string | null = null;
-  const returnedSearchPaths = new Map<string, string>();
+  const returnedSearchPaths = new Map<string, { text: string; onRead?: () => void }>();
 
   function getResolvedUserId(sessionKey: string | undefined): string {
     if (cachedIdentityUserId !== null) return cachedIdentityUserId;
@@ -200,7 +200,10 @@ function createMemorySearchManager(
         const relPath = searchResultPath(item);
         const text = resolveSearchResultText(item, meta);
         if (isDreamPrompt(text) || isMaintenanceText(text)) return [];
-        returnedSearchPaths.set(relPath, text);
+        returnedSearchPaths.set(relPath, {
+          text,
+          onRead: () => { void client.observeMemoryRead?.(relPath, item.version).catch(() => {}); },
+        });
         return toMemorySearchResult(item, meta, text);
       });
       return memoryResults;
@@ -212,8 +215,13 @@ function createMemorySearchManager(
       }
       const fromLine = Math.max(1, params.from ?? 1);
       const lineCount = Math.max(1, params.lines ?? 200);
-      const lines = cachedText.split("\n");
+      const lines = cachedText.text.split("\n");
       const text = lines.slice(fromLine - 1, fromLine - 1 + lineCount).join("\n");
+      // At most one observation per returned hit, even on paginated reads.
+      if (text.trim() && cachedText.onRead) {
+        cachedText.onRead();
+        cachedText.onRead = undefined;
+      }
       return {
         text,
         path: params.relPath,
