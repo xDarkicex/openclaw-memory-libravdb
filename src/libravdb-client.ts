@@ -483,10 +483,11 @@ export class LibravDBClient {
 
   async searchTextCollections(
     req: PartialMessage<SearchTextCollectionsRequest>,
+    opts?: Pick<CallOptions, "signal">,
   ): Promise<SearchTextResponse> {
     this.guardOpen();
     if (this.readTenants.length === 0) {
-      return this.client.searchTextCollections(req);
+      return this.client.searchTextCollections(req, opts);
     }
     // Fan-out must not retarget concurrent writes or restore a stale default.
     // Bind the tenant to each read request and snapshot this search's access list.
@@ -497,7 +498,9 @@ export class LibravDBClient {
     let firstError: unknown;
     for (const t of readTenants) {
       try {
+        opts?.signal?.throwIfAborted();
         const resp = await this.client.searchTextCollections(req, {
+          ...opts,
           headers: { "libravdb-tenant-key": t },
         });
         succeeded = true;
@@ -603,6 +606,7 @@ export class LibravDBClient {
 
   async expandSummary(
     req: PartialMessage<ExpandSummaryRequest>,
+    opts?: Pick<CallOptions, "signal">,
   ): Promise<ExpandSummaryResponse> {
     this.guardOpen();
     const graphMode = Boolean(req.recordId);
@@ -625,7 +629,7 @@ export class LibravDBClient {
     }
     const response = await this.client.expandSummary(
       routed,
-      tenant ? { headers: { "libravdb-tenant-key": tenant } } : undefined,
+      tenant ? { ...opts, headers: { "libravdb-tenant-key": tenant } } : opts,
     );
     if (reference) {
       // Graph edges stay within the source tenant. Their collections are not
@@ -676,9 +680,10 @@ export class LibravDBClient {
 
   async getUserCard(
     req: PartialMessage<GetUserCardRequest>,
+    opts?: Pick<CallOptions, "signal">,
   ): Promise<GetUserCardResponse> {
     this.guardOpen();
-    return this.client.getUserCard(req);
+    return this.client.getUserCard(req, opts);
   }
 
   async listByMeta(

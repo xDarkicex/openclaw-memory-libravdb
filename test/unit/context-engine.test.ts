@@ -511,6 +511,43 @@ test("context engine aborts BeforeTurnKernel transport on local timeout", async 
   assert.equal(client.calls.filter((call) => call.method === "assembleContextInternal").length, 1);
 });
 
+test("prediction overlaps assembly and bootstrap reads run concurrently in stable prompt order", async () => {
+  const client = new FakeClient();
+  const starts = new Set<string>();
+  let open!: () => void;
+  const gate = new Promise<void>(resolve => { open = resolve; });
+  const arrive = async (key: string) => {
+    starts.add(key);
+    if (starts.size === 5) open();
+    await gate;
+  };
+  installBeforeTurnKernel(client, async () => {
+    await arrive("prediction");
+    return {predictions: []};
+  });
+  client.assembleContextInternal = async () => {
+    starts.add("assembly");
+    return client.assembleResponse;
+  };
+  client.searchTextCollections = async () => {
+    await arrive("continuity");
+    return {results: []};
+  };
+  Object.assign(client, {async getUserCard({userId}: {userId: string}) {
+    await arrive(userId);
+    return {cardJson: userId};
+  }});
+  const engine = buildContextEngineFactory(fakeRuntime(client), {
+    userId: "fixed-user", beforeTurnTimeoutMs: 1500, assembleTimeoutMs: 2000,
+  });
+  const result = await engine.assemble({
+    sessionId: "s1-overlap-" + Date.now(), messages: [makeMessage("user", "find my last note")],
+    tokenBudget: 4000, prompt: "find my last note",
+  });
+  assert.equal(starts.size, 5);
+  assert.match(result.systemPromptAddition, /bot_persona>[\s\S]*<user_context>[\s\S]*<continuity_context>/);
+});
+
 test("context engine clears assemble timeout after success and failure", async () => {
   const originalSetTimeout = globalThis.setTimeout;
   const originalClearTimeout = globalThis.clearTimeout;
@@ -4786,13 +4823,14 @@ test("bootstrap does not orphan an ingestion that is still in flight", async () 
   let inFlight = 0;
   let maxInFlight = 0;
   const releases: Array<() => void> = [];
+  let calls = 0;
   (client as unknown as {
     afterTurnKernel: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
   }).afterTurnKernel = async (params) => {
     client.calls.push({ method: "afterTurnKernel", params });
     inFlight += 1;
     maxInFlight = Math.max(maxInFlight, inFlight);
-    await new Promise<void>((resolve) => { releases.push(resolve); });
+    if (++calls === 1) await new Promise<void>((resolve) => { releases.push(resolve); });
     inFlight -= 1;
     return { ok: true, turnCount: 1 };
   };
@@ -4832,9 +4870,10 @@ test("bootstrap does not orphan an ingestion that is still in flight", async () 
     "bootstrap orphaned the in-flight ingestion and a second one ran concurrently",
   );
 
-  for (let i = 0; i < 5 && releases.length > 0; i += 1) {
-    releases.shift()?.();
-    await tick();
-  }
+  // Checkpoint I/O can take arbitrarily many event-loop ticks. Only gate
+  // the first RPC and check the high-water mark after both have finished.
+  releases.shift()!();
   await flushIngestion(engine);
+  assert.equal(calls, 2);
+  assert.equal(maxInFlight, 1);
 });

@@ -112,6 +112,36 @@ Continuity, the user card, and the bot persona are fetched for the bootstrap
 turn where they are injected. Established conversations do not wait for these
 bootstrap-only reads when assembling later turns.
 
+After waiting for pending session ingestion, the engine starts prediction and
+assembly together. Bootstrap reads run concurrently and the prompt keeps the
+persona, user card, continuity and rules in that order. The RPCs share the
+`assembleTimeoutMs` deadline (30 seconds by default). Prediction also has
+its shorter `beforeTurnTimeoutMs` limit. Optional reads can expire without
+discarding the assembled conversation. Client startup, compaction and the
+five-second ingestion drain have separate timing.
+
+The engine validates the supplied transcript through the last user message
+before extending a cached SHA-256 digest. The host can mutate old messages,
+so validation still visits the prefix and renders structured content. An edit,
+rewind or cache eviction causes a rebuild. Cached strings stay in memory only.
+
+### Turn checkpoints and recovery
+
+One queue serializes writes for a session in the gateway process. Independent
+sessions can make progress concurrently. Each destination and session has a
+JSON checkpoint and a generation-specific JSONL journal in the same directory.
+The checkpoint selects the journal by UUID. Acknowledged batches append to
+the journal. At 64 entries or twice the prior checkpoint size, whichever is
+larger, the writer atomically replaces the checkpoint and rotates the journal.
+
+On a cold read or file change the engine replays complete batches, verifies the
+hash chain and removes an incomplete final line before appending. Verification
+failures on active checkpoints stop ingestion so the caller can retry. Existing
+standalone checkpoints remain readable and migrate on the next acknowledged
+write. Keep the checkpoint and journal together when backing up a stopped
+gateway. Older plugin versions only see the checkpoint and can miss later
+acknowledgements. Avoid simultaneous writers from multiple processes.
+
 ### `compact`
 
 Compaction is explicit rather than background-only. The host can request a

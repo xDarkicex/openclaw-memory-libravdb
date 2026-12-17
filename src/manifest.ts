@@ -1,3 +1,4 @@
+import { appendDelta, checkpoint, loadActive, readCheckpointSync } from "./manifest-journal.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
@@ -31,6 +32,16 @@ export interface KernelCompatibleMessage {
   role: string;
   content: string;
   id?: string;
+}
+
+async function fileExists(file: string) {
+  try {
+    await fs.promises.stat(file);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
 }
 
 export class TurnManifestStore {
@@ -82,7 +93,7 @@ export class TurnManifestStore {
             if (fs.existsSync(candidate)) {
               try {
                 const raw = fs.readFileSync(candidate, "utf8");
-                const manifest = JSON.parse(raw) as TurnManifest;
+                const manifest = readCheckpointSync(candidate, raw);
                 if (manifest.sessionId === sessionId && this.verifyChain(manifest)) {
                   return manifest;
                 }
@@ -122,7 +133,7 @@ export class TurnManifestStore {
 
     try {
       const raw = fs.readFileSync(filePath, "utf8");
-      const manifest = JSON.parse(raw) as TurnManifest;
+      const manifest = readCheckpointSync(filePath, raw);
 
       if (manifest.sessionId !== sessionId) {
         logger?.warn?.(`[LibraVDB] Manifest session mismatch for ${sessionId}. Forcing re-sync.`);
@@ -134,7 +145,7 @@ export class TurnManifestStore {
         if (fs.existsSync(candidate)) {
           try {
             const activeRaw = fs.readFileSync(candidate, "utf8");
-            const activeManifest = JSON.parse(activeRaw) as TurnManifest;
+            const activeManifest = readCheckpointSync(candidate, activeRaw);
             if (activeManifest.sessionId === sessionId && this.verifyChain(activeManifest)) {
               return activeManifest;
             }
@@ -159,6 +170,36 @@ export class TurnManifestStore {
       logger?.error?.(`[LibraVDB] Failed to read manifest for ${sessionId}:`, e);
       return this.createEmpty(sessionId);
     }
+  }
+
+  // Engine calls are serialized by session. Legacy adoption still uses the
+  // existing synchronous claim exactly once, only when a legacy file exists.
+  public async loadForTurn(sessionId: string, logger?: Parameters<TurnManifestStore["load"]>[1]) {
+    const file = this.getManifestPath(sessionId);
+    try {
+      return await loadActive(file, m =>
+        m.sessionId === sessionId && m.destination === this.destination && this.verifyChain(m));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        logger?.error?.("Failed to verify manifest", err);
+        throw err;
+      }
+      const legacy = path.join(this.getManifestDir(), this.hashString(sessionId) + ".manifest.json");
+      if (await fileExists(file)) throw err;
+      if (await fileExists(legacy)) return this.load(sessionId, logger);
+      return this.createEmpty(sessionId);
+    }
+  }
+
+  public async resetForTurn(base: TurnManifest, current: () => boolean) {
+    base.destination = this.destination;
+    await checkpoint(this.getManifestPath(base.sessionId), base, current);
+  }
+
+  public async persistDelta(base: TurnManifest, delta: TurnManifest, current: () => boolean) {
+    base.destination = this.destination;
+    const {turns, tailHash, version, recoveryPending} = delta;
+    await appendDelta(this.getManifestPath(base.sessionId), base, {turns, tailHash, version, recoveryPending}, current);
   }
 
   public save(manifest: TurnManifest): void {

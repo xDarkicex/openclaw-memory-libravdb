@@ -59,7 +59,9 @@ for (const blockedRead of ["continuity", "user", "persona", undefined]) {
       assert.equal((await assembly).systemPromptAddition, "assembled context");
     } else {
       const result = await assembly;
-      assert.deepEqual(calls, ["continuity", "summary", "user", "persona"]);
+      // The two independent card reads start before the dependent summary RPC.
+      assert.deepEqual(calls, ["continuity", "user", "persona", "summary"]);
+      assert.match(result.systemPromptAddition, /helpful bot persona[\s\S]*known user card[\s\S]*earlier conversation summary/);
       for (const text of ["assembled context", "earlier conversation summary", "known user card", "helpful bot persona"]) {
         assert.ok(result.systemPromptAddition.includes(text), `bootstrap retains ${text}`);
       }
