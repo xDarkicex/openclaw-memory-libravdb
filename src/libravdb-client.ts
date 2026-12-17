@@ -510,6 +510,14 @@ export class LibravDBClient {
     return response.toJson();
   }
 
+  async insertAgentNote(id: string, text: string, metadata: Record<string, unknown>) {
+    this.guardOpen();
+    const result = await this.client.insertText({
+      collection: "agent_notes", id, text, metadataJson: new TextEncoder().encode(JSON.stringify(metadata)),
+    });
+    if (!result.ok) throw new Error("Note write rejected");
+  }
+
   async searchText(req: PartialMessage<SearchTextRequest>): Promise<SearchTextResponse> {
     this.guardOpen();
     return this.client.searchText(req);

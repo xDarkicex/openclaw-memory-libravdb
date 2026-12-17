@@ -276,6 +276,7 @@ function stringifyKernelBlock(block: unknown): string {
       return typeof record.thinking === "string" ? record.thinking : "";
     case "toolCall": {
       const name = typeof record.name === "string" ? record.name : "tool";
+      if (name === "libra_agent_note" || name === "libra_agent_note_search") return "";
       const args = record.arguments;
       let renderedArgs = "";
       if (typeof args === "string") {

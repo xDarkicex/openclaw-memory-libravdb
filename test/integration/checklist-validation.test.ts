@@ -23,6 +23,8 @@ test("manifest and package metadata satisfy checklist structure", async () => {
     "libravdb_memory_search",
     "libravdb_memory_query",
     "libravdb_memory_get",
+    "libra_agent_note",
+    "libra_agent_note_search",
     "memory_describe",
     "memory_expand",
     "memory_grep",
