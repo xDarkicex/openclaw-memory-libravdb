@@ -79,3 +79,17 @@ test("memory-only gateway scopes explicit all and never substitutes memory for s
   assert.deepEqual((await ask("sessions")).details, {disabled:true,error:"access_denied"});
   assert.deepEqual(calls, [["user:mq","global"]]);
 });
+
+test("a keyword-only when request explains how to retry without disabling the tool", async () => {
+  const tools = createLibraVdbMemoryTools(async () => ({
+    async status() { return {ok:true}; },
+    async queryMemory() { throw Object.assign(new Error("private"), {code:3}); },
+  }) as never, {userId:"mq"} as PluginConfig, console);
+  const result = await tools.createQueryTool().execute("q", {
+    operation:"when", corpus:"all", query:"wealth tax Prop 40 California ballot",
+  });
+  const details = result.details as Record<string,unknown>;
+  assert.equal(details.retryable, true);
+  assert.match(String(details.hint), /When did we first discuss/);
+  assert.equal(details.disabled, undefined);
+});

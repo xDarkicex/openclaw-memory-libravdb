@@ -242,6 +242,11 @@ export function createLibraVdbMemoryTools(
               : code === 9 ? "history_unavailable"
               : code === 8 ? "capacity" : code === 4 ? "deadline"
               : code === 12 ? "unsupported" : "unavailable";
+            if (reason === "invalid_request" && params.operation === "when" && !params.operands &&
+                !/^(?:when did|on (?:what|which) date did) /i.test(query.trim())) {
+              return jsonToolResult({ error: reason, retryable: true,
+                hint: "Retry with the full question, preserving the original topic. For first mentions use 'When did we first discuss <topic>?' with corpus=all. For a structured event supply operands.event." });
+            }
             return jsonToolResult({ disabled: true, error: reason });
           }
         },
