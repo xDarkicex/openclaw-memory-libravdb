@@ -1,3 +1,4 @@
+import { agentNoteTool } from "./agent-notes.js";
 import { createAgentExclusionGuard } from "./agent-exclusion.js";
 import { resolveIdentity, resolveTenantKey, resolveReadTenants } from "./identity.js";
 import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
@@ -147,6 +148,8 @@ export function register(api: OpenClawPluginApi) {
     }
     registerMemoryTool((ctx) => memoryTools.createSearchTool(ctx), { names: ["libravdb_memory_search"] });
     registerMemoryTool((ctx) => memoryTools.createGetTool(ctx), { names: ["libravdb_memory_get"] });
+    registerMemoryTool((ctx) => agentNoteTool(runtimeOrNull.getClient, ctx, false), { names: ["libra_agent_note"] });
+    registerMemoryTool((ctx) => agentNoteTool(runtimeOrNull.getClient, ctx, true), { names: ["libra_agent_note_search"] });
   }
 
   // Recall tools: describe, expand, grep — available when the runtime exists.

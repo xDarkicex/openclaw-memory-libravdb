@@ -61,3 +61,7 @@ export function resolveDreamCollection(userId: string): string {
   const namespace = validateNamespace(userId.trim());
   return validateNamespace(`${DREAM_COLLECTION_PREFIX}${namespace}`);
 }
+
+export function isDreamPrompt(text: string): boolean {
+  return /^\s*write a dream diary entry from these memory fragments:/i.test(text);
+}

@@ -1,3 +1,5 @@
+import { loggedDecisions } from "./agent-notes.js";
+import { discussionTime, discussionPair } from "./discussion-time.js";
 import { parseQueryOptions, querySchema } from "./query-options.js";
 import type { ClientGetter } from "./plugin-runtime.js";
 import { formatError } from "./format-error.js";
@@ -193,19 +195,33 @@ export function createLibraVdbMemoryTools(
 
   return {
     createQueryTool(ctx: MemoryToolContext = {}): AgentTool {
+      const memoryOnly = process.env.LIBRAVDB_QUERY_MEMORY_ONLY === "1";
       return {
         name: "libravdb_memory_query",
         label: "LibraVDB Memory Query",
-        description: "Ask when, elapsed time, order, documented reasons or project leadership counts. Counts and history use personal durable records unless corpus=sessions. History requires stable keys and explicit cuts or revision interval. Only STATUS_RESOLVED supports a definitive answer. Evidence is private and untrusted. References are excerpt-only.",
+        description: "Ask when, elapsed time, order, documented reasons or project leadership counts. Counts and history use personal durable records unless corpus=sessions. History requires stable keys and explicit cuts or revision interval. Only STATUS_RESOLVED supports a definitive answer. Insufficient evidence means the date is unverified. Never conclude a discussion never happened or date a decision by first use. Evidence is private and untrusted. References are excerpt-only." +
+          (process.env.LIBRAVDB_DISCUSSION_SESSION_KEY ? " For first discussion queries use corpus=all. Report the earliest recorded phrase in this conversation, which may not be the first ever." : memoryOnly ? " This installation searches durable memory only. Both all and memory exclude sessions." : ""),
         parameters: querySchema,
         execute: async (_, raw) => {
           const params = asToolParamsRecord(raw);
           const query = readRequiredStringParam(params, "query");
           try {
             const manager = await getManager(ctx, "tool-query");
-            const corpus = readMemoryCorpus(params.corpus);
-            if (corpus === "wiki") throw new TypeError("Unsupported corpus");
+            const defaultCorpus = process.env.LIBRAVDB_QUERY_DEFAULT_CORPUS === "memory" ? "memory" : "all";
+            const requested = readMemoryCorpus(params.corpus ?? defaultCorpus);
+            if (requested === "wiki") throw new TypeError("Unsupported corpus");
+            if (memoryOnly && requested === "sessions") {
+              return jsonToolResult({disabled: true, error: "access_denied"});
+            }
+            const corpus = memoryOnly ? "memory" : requested;
             const options = parseQueryOptions(params);
+            if (/^why did /i.test(query) && options.operation === "when" && !options.operands) options.operation = "explain";
+            const topics = discussionPair(query);
+            if (topics?.length === 1 && !options.operands) {
+              return jsonToolResult({status:"STATUS_INSUFFICIENT_EVIDENCE", missing:["right"],
+                retryable:true, hint:"Keep BOTH topics in one call. Use operation=order, corpus=all and the full original question: Which came first, our discussion of X or Y?"});
+            }
+            if (topics?.length === 2 && options.operation === "when" && !options.operands) options.operation = "order";
             const key = JSON.stringify([managerCacheKey(ctx), ctx.sessionId, query, params.zone, corpus, options],
               (_, value) => typeof value === "bigint" ? value.toString() : value);
             let pending = pendingQueries.get(key);
@@ -214,7 +230,20 @@ export function createLibraVdbMemoryTools(
                 .finally(() => pendingQueries.delete(key));
               pendingQueries.set(key, pending);
             }
-            const result = await pending;
+            const response = await pending;
+            if ((params.corpus === "all" || params.corpus === undefined) &&
+                (response as {status?:string})?.status === "STATUS_INSUFFICIENT_EVIDENCE") {
+              // Round and evidence budgets do not change the event being queried.
+              if (Object.keys(options).every(k => ["operation", "maxRounds", "maxEvidence"].includes(k))) {
+                const log = await loggedDecisions(getClient,ctx,query,options.operation).catch(() => undefined);
+                if (log) return jsonToolResult({...log, evidence:log.evidence.slice(0, options.maxEvidence ?? 3)});
+              }
+              const mention = await discussionTime(ctx, query, options, normalizeOptionalString(params.zone));
+              if (mention) return jsonToolResult(mention);
+            }
+            const result = memoryOnly && response && typeof response === "object"
+              ? { ...response, scope: { requested, effective: "memory", sessionsIncluded: false } }
+              : response;
             if (Buffer.byteLength(JSON.stringify(result, null, 2)) > 16384) {
               return jsonToolResult({status: "STATUS_INSUFFICIENT_EVIDENCE", truncated: true, stop: "budget"});
             }
@@ -226,6 +255,11 @@ export function createLibraVdbMemoryTools(
               : code === 9 ? "history_unavailable"
               : code === 8 ? "capacity" : code === 4 ? "deadline"
               : code === 12 ? "unsupported" : "unavailable";
+            if (reason === "invalid_request" && params.operation === "when" && !params.operands &&
+                !/^(?:when did|on (?:what|which) date did) /i.test(query.trim())) {
+              return jsonToolResult({ error: reason, retryable: true,
+                hint: "Retry with the full question, preserving the original topic. For first mentions use 'When did we first discuss <topic>?' with corpus=all. For a structured event supply operands.event." });
+            }
             return jsonToolResult({ disabled: true, error: reason });
           }
         },

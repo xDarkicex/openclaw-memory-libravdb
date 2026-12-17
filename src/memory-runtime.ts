@@ -97,7 +97,8 @@ function createMemorySearchManager(
       if ((options.history || personalCount) && corpus !== "sessions") {
         collections = collections.filter(name => name === resolveUserCollection(userId));
       }
-      const client = await getClient(scope);
+      // QueryMemory accepts a single tenant. Keep ordinary search fan-out separate.
+      const client = await getClient({ ...scope, primaryOnly: true });
       return client.queryMemory(query, collections, zone, options);
     },
     async search(queryOrParams: string | MemorySearchParams = {}, opts: MemorySearchParams = {}) {

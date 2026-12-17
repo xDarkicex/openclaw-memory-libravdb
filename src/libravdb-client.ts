@@ -495,7 +495,7 @@ export class LibravDBClient {
 
   // ── Search / query ───────────────────────────────────────────────
 
-  async queryMemory(query: string, collections: string[], zone?: string, options: QueryOptions = {}) {
+  async queryMemory(query: string, collections: string[], zone?: string, options: QueryOptions = {}): Promise<unknown> {
     this.guardOpen();
     if (!collections.length || this.readTenants.some(t => t !== this.tenantKey)) {
       throw new Error("Temporal query requires a single authorized scope.");
@@ -508,6 +508,14 @@ export class LibravDBClient {
     if (!client.queryMemory) throw new Error("Temporal query unavailable.");
     const response = await client.queryMemory({...options, query, collections, ...(zone ? {zone} : {})});
     return response.toJson();
+  }
+
+  async insertAgentNote(id: string, text: string, metadata: Record<string, unknown>) {
+    this.guardOpen();
+    const result = await this.client.insertText({
+      collection: "agent_notes", id, text, metadataJson: new TextEncoder().encode(JSON.stringify(metadata)),
+    });
+    if (!result.ok) throw new Error("Note write rejected");
   }
 
   async searchText(req: PartialMessage<SearchTextRequest>): Promise<SearchTextResponse> {
