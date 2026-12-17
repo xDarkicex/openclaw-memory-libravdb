@@ -214,6 +214,7 @@ export function createLibraVdbMemoryTools(
             }
             const corpus = memoryOnly ? "memory" : requested;
             const options = parseQueryOptions(params);
+            if (/^why did /i.test(query) && options.operation === "when" && !options.operands) options.operation = "explain";
             const topics = discussionPair(query);
             if (topics?.length === 1 && !options.operands) {
               return jsonToolResult({status:"STATUS_INSUFFICIENT_EVIDENCE", missing:["right"],

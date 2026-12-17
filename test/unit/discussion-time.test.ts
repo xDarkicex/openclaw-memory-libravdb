@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { findDiscussion, discussionTime, compareDiscussions, discussionPair } from "../../src/discussion-time.js";
+import { decisionEvidence, findDiscussion, discussionTime, compareDiscussions, discussionPair } from "../../src/discussion-time.js";
 
 test("first discussion uses retained direct messages, local date and original evidence", async () => {
   const sqlite = "node:sqlite";
@@ -44,5 +44,28 @@ test("discussion order separates ballot wording order from chronology", async ()
     assert.equal(compareDiscussions(db,"main",["Prop 40","Prop 42"])?.order,"before");
     assert.equal(compareDiscussions(db,"main",["Prop 42","Prop 40"])?.order,"after");
     assert.equal(compareDiscussions(db,"main",["Prop 42","Prop 99"]),undefined);
+  } finally { db.close(); }
+});
+
+test("decision evidence links local user concerns without inventing a decision time", async () => {
+  const sqlite = "node:sqlite";
+  const {DatabaseSync} = await import(sqlite);
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE session_windows(session_id,session_key,chat_type);
+      INSERT INTO session_windows VALUES(1,'main','direct'),(2,'other','direct');
+      CREATE VIRTUAL TABLE session_transcript_fts USING fts5(text,session_id UNINDEXED,message_id UNINDEXED,role UNINDEXED,timestamp UNINDEXED);`);
+    const add = db.prepare("INSERT INTO session_transcript_fts VALUES(?,?,?,?,?)");
+    add.run("Archive entries are drowning our results",1,"issue","user",1000);
+    add.run("Filter archive pollution",2,"other","user",2000);
+    add.run("Filter archive pollution",1,"assistant","assistant",2000);
+    add.run("Filter archive pollution",1,"late","user",900000);
+    assert.equal(decisionEvidence(db,"main","memory retrieval system","explain"),undefined);
+    add.run("Filter archive pollution",1,"proposal","user",3000);
+    const hit = decisionEvidence(db,"main","memory retrieval system","explain");
+    assert.equal(hit?.status,"STATUS_PARTIAL");
+    assert.deepEqual(hit?.evidence.map(e=>e.recordId),["issue","proposal"]);
+    assert.equal(decisionEvidence(db,"main","calendar","explain"),undefined);
+    assert.equal(findDiscussion(db,"main","archive entries polluting search results")?.evidence[0].recordId,"issue");
   } finally { db.close(); }
 });
