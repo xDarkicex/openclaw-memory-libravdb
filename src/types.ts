@@ -227,6 +227,14 @@ export interface LoggerLike {
 }
 
 export interface PredictedContext {
+  collection?: string;
+  score?: number;
+  sourceKind?: string;
+  sourceGeneration?: bigint;
+  recordVersion?: bigint;
+  horizon?: number;
+  expiresAtMs?: bigint;
+  evidenceFlags?: string[];
   id: string;
   text: string;
   reason: string;

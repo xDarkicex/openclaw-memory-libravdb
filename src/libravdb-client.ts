@@ -601,6 +601,16 @@ export class LibravDBClient {
     return this.client.summarizeMessages(req, opts);
   }
 
+  async observeMemoryRead(path: string, version: bigint): Promise<void> {
+    const ref = decodeRecordReference(path);
+    if (!ref?.collection || ref.tenant !== (this.tenantKey ?? "") || !version || version <= 0n) return;
+    this.guardOpen();
+    await this.client.bumpAccessCounts(
+      { updates: [{ collection: ref.collection, ids: [ref.id] }] },
+      { headers: { "libravdb-read-version": version.toString(), "libravdb-tenant-key": ref.tenant }, timeoutMs: 1000 },
+    );
+  }
+
   async expandSummary(
     req: PartialMessage<ExpandSummaryRequest>,
   ): Promise<ExpandSummaryResponse> {
