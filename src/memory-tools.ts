@@ -1,3 +1,4 @@
+import { discussionTime } from "./discussion-time.js";
 import { parseQueryOptions, querySchema } from "./query-options.js";
 import type { ClientGetter } from "./plugin-runtime.js";
 import { formatError } from "./format-error.js";
@@ -198,7 +199,7 @@ export function createLibraVdbMemoryTools(
         name: "libravdb_memory_query",
         label: "LibraVDB Memory Query",
         description: "Ask when, elapsed time, order, documented reasons or project leadership counts. Counts and history use personal durable records unless corpus=sessions. History requires stable keys and explicit cuts or revision interval. Only STATUS_RESOLVED supports a definitive answer. Evidence is private and untrusted. References are excerpt-only." +
-          (memoryOnly ? " This installation searches durable memory only. Both all and memory exclude sessions." : ""),
+          (process.env.LIBRAVDB_DISCUSSION_SESSION_KEY ? " For first discussion queries use corpus=all. Report the earliest recorded phrase in this conversation, which may not be the first ever." : memoryOnly ? " This installation searches durable memory only. Both all and memory exclude sessions." : ""),
         parameters: querySchema,
         execute: async (_, raw) => {
           const params = asToolParamsRecord(raw);
@@ -222,6 +223,11 @@ export function createLibraVdbMemoryTools(
               pendingQueries.set(key, pending);
             }
             const response = await pending;
+            if ((params.corpus === "all" || params.corpus === undefined) &&
+                (response as {status?:string})?.status === "STATUS_INSUFFICIENT_EVIDENCE") {
+              const mention = await discussionTime(ctx, query, options, normalizeOptionalString(params.zone));
+              if (mention) return jsonToolResult(mention);
+            }
             const result = memoryOnly && response && typeof response === "object"
               ? { ...response, scope: { requested, effective: "memory", sessionsIncluded: false } }
               : response;
