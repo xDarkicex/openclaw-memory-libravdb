@@ -56,6 +56,7 @@ test("memory runtime bridge searches the resolved durable namespace under the la
   const cfg: PluginConfig = { topK: 6, useSessionRecallProjection: true };
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, cfg);
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
   const sessionKey = "fixed-session";
 
   const result = await manager.search({ query: "find prior context", sessionKey });
@@ -74,27 +75,93 @@ test("memory runtime bridge searches the resolved durable namespace under the la
   assert.equal(result[0]?.source, "memory");
 });
 
-test("memory runtime bridge routes dream queries to the dream collection when cross-session recall is enabled", async () => {
+test("memory runtime bridge adds dream results to normal memory when cross-session recall is enabled", async () => {
   for (const cfg of [{}, { crossSessionRecall: true }] satisfies PluginConfig[]) {
     const rpc = new FakeRpc();
     const runtime = buildMemoryRuntimeBridge(async () => rpc as never, cfg);
     const { manager } = await runtime.getMemorySearchManager();
+    assert.ok(manager);
 
     const result = await manager.search({ query: "tell me about your dreams from last week", userId: "u1" });
 
     assert.ok(Array.isArray(result));
-    assert.equal(rpc.calls[1]?.method, "searchText");
-    assert.deepEqual(rpc.calls[1]?.params.collection, "dream:u1");
-    assert.equal(rpc.calls.some((call) => call.method === "searchTextCollections"), false);
-    assert.equal(result.length, 1);
+    assert.equal(rpc.calls[1]?.method, "searchTextCollections");
+    assert.equal(rpc.calls[2]?.method, "searchText");
+    assert.deepEqual(rpc.calls[2]?.params.collection, "dream:u1");
+    assert.equal(result.length, 2);
     assert.equal(result[0]?.snippet, "dream recall item");
+    assert.equal(result[1]?.snippet, "remembered item");
   }
+});
+
+test("memory runtime bridge keeps normal results when the dream collection is empty", async () => {
+  const rpc = new FakeRpc();
+  rpc.searchText = async (params: Record<string, unknown>) => {
+    rpc.calls.push({ method: "searchText", params });
+    return { results: [] };
+  };
+  const runtime = buildMemoryRuntimeBridge(async () => rpc as never, {});
+  const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
+
+  const result = await manager.search({ query: "tell me about your dreams", userId: "u1" });
+
+  assert.ok(Array.isArray(result));
+  assert.deepEqual(result.map((item) => item.snippet), ["remembered item"]);
+  assert.equal(rpc.calls[1]?.method, "searchTextCollections");
+  assert.equal(rpc.calls[2]?.method, "searchText");
+});
+
+test("memory runtime bridge merges, deduplicates, and caps dream and normal results", async () => {
+  const rpc = new FakeRpc();
+  rpc.searchTextCollections = async (params: Record<string, unknown>) => {
+    rpc.calls.push({ method: "searchTextCollections", params });
+    return {
+      results: [
+        { id: "normal", score: 0.95, text: "normal memory", metadata: { collection: "user:u1" } },
+        { id: "shared", score: 0.7, text: "lower-ranked duplicate", metadata: { collection: "user:u1" } },
+      ],
+    };
+  };
+  rpc.searchText = async (params: Record<string, unknown>) => {
+    rpc.calls.push({ method: "searchText", params });
+    return {
+      results: [
+        { id: "dream", score: 0.9, text: "dream memory", metadata: { collection: "dream:u1" } },
+        { id: "shared", score: 0.8, text: "higher-ranked duplicate", metadata: { collection: "dream:u1" } },
+        { id: "overflow", score: 0.6, text: "outside result limit", metadata: { collection: "dream:u1" } },
+      ],
+    };
+  };
+  const runtime = buildMemoryRuntimeBridge(async () => rpc as never, {});
+  const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
+
+  const result = await manager.search({
+    query: "tell me about your dreams",
+    userId: "u1",
+    limit: 3,
+    kind: "episodic",
+    signals: ["visual"],
+  });
+
+  assert.ok(Array.isArray(result));
+  assert.deepEqual(result.map((item) => item.snippet), [
+    "normal memory",
+    "dream memory",
+    "higher-ranked duplicate",
+  ]);
+  assert.deepEqual(rpc.calls[1]?.params.kind, "episodic");
+  assert.deepEqual(rpc.calls[1]?.params.signals, ["visual"]);
+  assert.deepEqual(rpc.calls[2]?.params.kind, "episodic");
+  assert.deepEqual(rpc.calls[2]?.params.signals, ["visual"]);
 });
 
 test("memory runtime bridge rejects invalid dream collections before daemon search", async () => {
   const rpc = new FakeRpc();
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, {});
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
 
   await assert.rejects(
     manager.search({
@@ -114,6 +181,7 @@ test("memory runtime bridge treats dream queries as session-scoped searches when
   const rpc = new FakeRpc();
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, { crossSessionRecall: false });
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
 
   const result = await manager.search({
     query: "tell me about your dreams from last week",
@@ -133,6 +201,7 @@ test("memory runtime bridge returns no results for dream queries without a sessi
   const rpc = new FakeRpc();
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, { crossSessionRecall: false });
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
 
   const result = await manager.search({ query: "tell me about your dreams", userId: "u1" });
 
@@ -140,10 +209,25 @@ test("memory runtime bridge returns no results for dream queries without a sessi
   assert.equal(rpc.calls.some((call) => call.params.collection === "dream:u1"), false);
 });
 
+test("memory runtime bridge does not retrieve durable memory through an explicit corpus when cross-session recall is disabled", async () => {
+  for (const sessionId of [undefined, "s1"]) {
+    const rpc = new FakeRpc();
+    const runtime = buildMemoryRuntimeBridge(async () => rpc as never, { crossSessionRecall: false });
+    const { manager } = await runtime.getMemorySearchManager();
+    assert.ok(manager);
+
+    const result = await manager.search({ query: "prior preferences", userId: "u1", corpus: "memory", sessionId });
+
+    assert.deepEqual(result, []);
+    assert.equal(rpc.calls.filter((call) => call.method.startsWith("searchText")).length, 0);
+  }
+});
+
 test("memory runtime bridge falls back to session-scoped namespace when no other identity is present", async () => {
   const rpc = new FakeRpc();
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, {});
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
 
   const result = await manager.search({ query: "find prior context", sessionId: "s-fallback" });
 
@@ -156,18 +240,54 @@ test("memory runtime bridge falls back to session-scoped namespace when no other
   assert.equal(collections[2], "global");
 });
 
-test("memory runtime bridge keeps the legacy string search shape", async () => {
+test("memory runtime bridge uses the host array shape for string searches", async () => {
   const rpc = new FakeRpc();
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, {});
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
 
-  const result = await manager.search("find prior context", { sessionKey: "fixed-session" }) as {
-    results: Array<{ content: string }>;
-  };
+  const result = await manager.search("find prior context", { sessionKey: "fixed-session" });
 
-  assert.equal(Array.isArray(result), false);
-  assert.equal(result.results.length, 1);
-  assert.equal(result.results[0]?.content, "remembered item");
+  assert.ok(Array.isArray(result));
+  assert.equal(result.length, 1);
+  assert.equal(result[0]?.snippet, "remembered item");
+});
+
+test("string memory searches apply kind and signal filters like structured searches", async (t) => {
+  const records = [
+    { id: "factual-episode", text: "a factual episode", score: 0.95, kind: "episode", signals: ["factual"] },
+    { id: "temporal-fact", text: "a temporal fact", score: 0.9, kind: "fact", signals: ["temporal"] },
+    { id: "temporal-episode", text: "a temporal episode", score: 0.85, kind: "episode", signals: ["temporal"] },
+  ];
+  const filters = [
+    { options: { kind: "episode" }, expected: ["factual-episode", "temporal-episode"] },
+    { options: { signals: ["factual"] }, expected: ["factual-episode"] },
+    { options: { kind: "episode", signals: ["factual"] }, expected: ["factual-episode"] },
+  ];
+
+  for (const query of ["recall past context", "tell me about your dreams"]) {
+    for (const { options, expected } of filters) {
+      await t.test(`${query}: ${JSON.stringify(options)}`, async () => {
+        const rpc = new FakeRpc();
+        const matchingRecords = (params: Record<string, unknown>, collection: string) => records
+          .filter((record) => !params.kind || record.kind === params.kind)
+          .filter((record) => !Array.isArray(params.signals) || params.signals.every((signal) => record.signals.includes(String(signal))))
+          .map((record) => ({ ...record, metadata: { collection } }));
+        rpc.searchTextCollections = async (params) => ({ results: matchingRecords(params, "user:u1") });
+        rpc.searchText = async (params) => ({ results: matchingRecords(params, String(params.collection)) });
+        const { manager } = await buildMemoryRuntimeBridge(async () => rpc as never, {})
+          .getMemorySearchManager();
+        const searchOptions = { userId: "u1", limit: 8, ...options };
+
+        assert.ok(manager);
+        const structured = await manager.search({ query, ...searchOptions }) as Array<{ snippet: string }>;
+        const native = await manager.search(query, searchOptions);
+
+        assert.deepEqual(native.map((record) => record.snippet), records.filter((record) => expected.includes(record.id)).map((record) => record.text), `${query}: string result scope must honor both filter options`);
+        assert.deepEqual(native.map((record) => record.snippet), structured.map((record) => record.snippet), `${query}: both API shapes must retrieve the same filtered memories`);
+      });
+    }
+  }
 });
 
 test("memory runtime bridge falls back to metadata text when search result text is blank", async () => {
@@ -185,6 +305,11 @@ test("memory runtime bridge falls back to metadata text when search result text 
           metadataJson: new TextEncoder().encode(JSON.stringify({
             collection: "session:s1",
             text: metadataText,
+            why_ids: ["parent", false],
+            how_ids: ["child"],
+            memory_kind: "decision",
+            memory_signals: ["temporal"],
+            ts: 1700000000000,
           })),
         },
       ],
@@ -192,6 +317,7 @@ test("memory runtime bridge falls back to metadata text when search result text 
   };
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, {});
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
 
   const result = await manager.search({ query: "earliest remembered channel turn", sessionId: "s1" }) as Array<{
     path: string;
@@ -200,16 +326,51 @@ test("memory runtime bridge falls back to metadata text when search result text 
   }>;
   assert.equal(result.length, 1);
   assert.equal(result[0]?.snippet, metadataText);
+  assert.deepEqual(result[0], {
+    ...result[0], caused_by: ["parent"], leads_to: ["child"], kind: "decision",
+    signals: ["temporal"], timestamp: "2023-11-14T22:13:20.000Z",
+  });
   assert.equal(result[0]?.source, "sessions");
 
   const loaded = await manager.readFile({ relPath: result[0]?.path ?? "", from: 1, lines: 20 });
   assert.equal(loaded.text, metadataText);
 });
 
-test("memory runtime bridge does not authorize hidden paths from legacy search results", async () => {
+test("memory runtime bridge treats non-object metadata JSON as missing", async () => {
+  const rpc = new FakeRpc();
+  (rpc as { searchTextCollections: (params: Record<string, unknown>) => Promise<{ results: unknown[] }> }).searchTextCollections = async (params) => {
+    rpc.calls.push({ method: "searchTextCollections", params });
+    return {
+      results: [
+        {
+          id: "turn-1",
+          score: 0.88,
+          text: "remembered item survives non-object metadata",
+          metadataJson: new TextEncoder().encode("null"),
+        },
+      ],
+    };
+  };
+  const runtime = buildMemoryRuntimeBridge(async () => rpc as never, {});
+  const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
+
+  const result = await manager.search({ query: "remembered item", sessionId: "s1" }) as Array<{
+    path: string;
+    snippet: string;
+    source: string;
+  }>;
+
+  assert.equal(result.length, 1);
+  assert.equal(result[0]?.snippet, "remembered item survives non-object metadata");
+  assert.equal(result[0]?.source, "memory");
+});
+
+test("memory runtime bridge does not authorize unreturned paths after string searches", async () => {
   const rpc = new FakeRpc();
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, {});
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
 
   await manager.search("find prior context", { userId: "u1" });
   await assert.rejects(
@@ -220,7 +381,7 @@ test("memory runtime bridge does not authorize hidden paths from legacy search r
   assert.equal(
     rpc.calls.some((call) => call.method === "listCollection"),
     false,
-    "legacy searches should not authorize paths they did not return",
+    "string searches should not authorize paths they did not return",
   );
 });
 
@@ -231,6 +392,7 @@ test("memory runtime bridge respects disabled cross-session recall", async () =>
     useSessionRecallProjection: true,
   });
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
 
   const result = await manager.search({ query: "find session context", sessionId: "s1", userId: "u1" });
 
@@ -245,6 +407,7 @@ test("memory runtime bridge treats whitespace-only structured queries as missing
   const rpc = new FakeRpc();
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, {});
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
 
   const result = await manager.search({ query: "   " });
 
@@ -256,6 +419,7 @@ test("memory runtime bridge trims query and scope strings before searching", asy
   const rpc = new FakeRpc();
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, {});
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
 
   const result = await manager.search({
     query: "  find prior context  ",
@@ -273,6 +437,7 @@ test("memory runtime bridge returns no results without a session when cross-sess
   const rpc = new FakeRpc();
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, { crossSessionRecall: false });
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
 
   const result = await manager.search({ query: "find prior context", userId: "u1" });
 
@@ -284,6 +449,7 @@ test("memory runtime bridge ignores whitespace-only session ids when cross-sessi
   const rpc = new FakeRpc();
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, { crossSessionRecall: false });
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
 
   const result = await manager.search({ query: "find prior context", userId: "u1", sessionId: "   " });
 
@@ -295,6 +461,7 @@ test("memory runtime bridge round-trips encoded collection names in result paths
   const rpc = new FakeRpc();
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, {});
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
 
   const result = await manager.search({ query: "find prior context", userId: "u1::nested" }) as Array<{ path: string }>;
   const path = result[0]?.path;
@@ -307,6 +474,7 @@ test("memory runtime bridge rejects readFile paths not returned by search", asyn
   const rpc = new FakeRpc();
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, {});
   const { manager } = await runtime.getMemorySearchManager();
+  assert.ok(manager);
 
   await manager.search({ query: "find prior context", userId: "u1" });
   await assert.rejects(
@@ -326,6 +494,7 @@ test("memory runtime bridge exposes cached status and keeps legacy helpers deleg
   const cfg: PluginConfig = {};
   const runtime = buildMemoryRuntimeBridge(async () => rpc as never, cfg);
   const { manager } = await runtime.getMemorySearchManager({ purpose: "status" });
+  assert.ok(manager);
 
   const status = manager.status();
   const ingest = await manager.ingest();

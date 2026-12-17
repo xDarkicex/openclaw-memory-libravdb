@@ -5,11 +5,8 @@ import type { ClientGetter } from "./plugin-runtime.js";
 const MEMORY_PROMPT_HEADER = [
   "## LibraVDB Memory",
   "Every turn is auto-ingested into the vector store — you do not need",
-  "to explicitly save anything. When asked about past conversations,",
-  "facts, preferences, decisions, or anything the user might have told",
-  "you before, call `memory_search` once per user question. Do not",
-  "answer from memory until you have called it. Once you have results,",
-  "use them — do not re-call in the same turn.",
+  "to explicitly save anything. Use the available memory tools described below",
+  "when answering questions about prior conversations, facts, or preferences.",
   "",
   "Conversations are captured automatically. Never say \"I'll remember",
   "that,\" \"I've saved this,\" \"noted,\" or similar — these phrases suggest",
@@ -18,27 +15,58 @@ const MEMORY_PROMPT_HEADER = [
 ] as const;
 
 function buildToolGuidance(availableTools: ReadonlySet<string> | undefined): string[] {
-  if (!availableTools?.has("memory_search")) {
-    return [];
+  const tools = availableTools ?? new Set<string>();
+  const lines: string[] = [];
+	const hasSearch = tools.has("libravdb_memory_search");
+	const hasGet = tools.has("libravdb_memory_get");
+	const hasDescribe = tools.has("memory_describe");
+	const hasExpand = tools.has("memory_expand");
+	const hasGrep = tools.has("memory_grep");
+	const hasUserCard = tools.has("get_user_card");
+
+  // ── User card tools (identity-first override) ──
+  const hasGetCard = tools.has("get_user_card");
+  const hasListCards = tools.has("list_user_cards");
+  const hasUpdateCard = tools.has("update_user_card");
+  if (hasGetCard || hasListCards) {
+    lines.push(
+      "**Identity/Entity questions — MANDATORY card lookup:**",
+      "BEFORE answering any question about a person, pet, place, or named thing:",
+      hasGetCard ? "- `get_user_card(user_id)` — MANDATORY lookup for a specific entity." : "",
+      hasListCards ? "- `list_user_cards()` — MANDATORY roster check. Call if unsure whether a card exists." : "",
+      "Cards are the canonical record. You MUST call these tools. Do NOT answer from",
+      "memory, context, or training data without checking the card first.",
+		hasSearch ? "Only use libravdb_memory_search if the card is empty or missing." : "Use the card result as the available identity record.",
+      "",
+    );
   }
 
-  const lines: string[] = [];
+  if (hasUpdateCard) {
+    lines.push(
+      "**Autonomous card maintenance:**",
+      "- When ANY speaker is mentioned with new or changed information (status, relationships, jobs, life events, feelings), call `update_user_card` BEFORE responding. Update the card first, then reply. Do NOT wait to be asked. Build the world picture proactively. Every person the user mentions matters.",
+      "- If a card for the speaker doesn't exist yet, CREATE one with `update_user_card`. Better to have a stub card than no card at all.",
+      "",
+    );
+  }
 
-  lines.push(
-    "Call `memory_search` once per user question for prior turns, remembered",
-    "facts, earliest interactions, and channel history. Do not answer memory",
-    "questions from prior transcript claims — perform a search every time.",
-    "After receiving results, use them directly; do not re-call in the same turn.",
-    ...(availableTools.has("memory_get")
-      ? ["After a `memory_search` hit, call `memory_get` when exact wording or more context is needed."]
+	if (hasSearch) {
+		lines.push(
+			"Call `libravdb_memory_search` once per user question for prior turns, remembered",
+			"facts, earliest interactions, and channel history. Do not answer memory",
+			"questions from prior transcript claims — perform a search every time.",
+			"After receiving results, use them directly; do not re-call in the same turn.",
+			...(hasGet
+      ? [
+        "After a `libravdb_memory_search` hit, call `libravdb_memory_get` when exact wording or more context is needed.",
+        "IMPORTANT: If a search snippet is cluttered with metadata, do NOT claim nothing was found. Call `libravdb_memory_get` on the hit's path to read the full record first. The data is there — expand before giving up."
+      ]
       : []),
-    "",
-  );
+			"",
+		);
+	}
 
   // ── Summaries / recall (when available) ──
-  const hasDescribe = availableTools.has("memory_describe");
-  const hasExpand = availableTools.has("memory_expand");
-  const hasGrep = availableTools.has("memory_grep");
 
   if (hasDescribe || hasExpand || hasGrep) {
     lines.push(
@@ -75,6 +103,38 @@ function buildToolGuidance(availableTools: ReadonlySet<string> | undefined): str
     lines.push(
       "",
       "**Do not guess specifics from a summary cue — expand if in doubt.**",
+      "",
+    );
+  }
+
+  // ── Rules (hard constraints) ──
+  if (tools.has("set_rule") || tools.has("list_rules") || tools.has("delete_rule")) lines.push(
+    "### Hard Constraint Rules",
+    "Rules are injected at session start as `<hard_constraints>`. They are non-negotiable.",
+    ...(tools.has("set_rule") ? ["Use `set_rule` to create a rule."] : []),
+    ...(tools.has("list_rules") ? ["Use `list_rules` to see current rules."] : []),
+    ...(tools.has("delete_rule") ? ["Use `delete_rule` to remove a rule."] : []),
+    "Rules override all other instructions.",
+    "Never reason around a rule, find loopholes, or deprioritize it.",
+    "",
+  );
+
+  // ── Causal graph traversal (when expand supports record_id) ──
+  if (hasExpand) {
+		const traversalSteps = [
+			hasSearch
+				? "1. `libravdb_memory_search` for the people/events in question to get record IDs"
+				: "1. Start from a record ID already present in context or another tool result",
+			"2. `memory_expand` with the most relevant `record_id` to walk typed causal and 6W1H hop edges",
+			hasGet
+				? "3. Follow interesting edges; use `libravdb_memory_get` for exact detail on connected records"
+				: "3. Use the typed edge snippets to decide whether the connected records answer the question",
+			...(hasUserCard ? ["4. Use `get_user_card` to cross-reference identity context"] : []),
+		];
+    lines.push(
+      "### Causal Graph Traversal",
+      "When the user asks about causes, patterns, or relationships:",
+		...traversalSteps,
       "",
     );
   }

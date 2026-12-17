@@ -86,6 +86,32 @@ test("memory_grep defaults to the active session id", async () => {
   assert.equal(client.calls[0]?.params.collection, "session_summary:active-session");
 });
 
+test("memory_grep applies limit across summaries and messages and reports omitted matches", async () => {
+  const client = new FakeRecallClient();
+  const tool = createMemoryGrepTool(async () => client as unknown as LibravDBClient, () => "active-session", silentLogger);
+
+  const result = await tool.execute("grep-global-limit", { pattern: "needle", scope: "both", limit: 1 });
+
+  assert.equal(result.details.summaries.length + result.details.turns.length, 1);
+  assert.equal(result.details.totalMatches, 1);
+  assert.equal(result.details.truncated, true);
+});
+
+test("memory_grep reports truncation when matching results exceed a single-corpus limit", async () => {
+  const client = new FakeRecallClient();
+  const originalSearch = client.searchText.bind(client);
+  client.searchText = async (params) => {
+    const response = await originalSearch(params);
+    return { results: [...response.results, { ...response.results[0]!, id: "sum-2" }] };
+  };
+  const tool = createMemoryGrepTool(async () => client as unknown as LibravDBClient, () => "active-session", silentLogger);
+
+  const result = await tool.execute("grep-truncation", { pattern: "needle", scope: "summaries", limit: 1 });
+
+  assert.equal(result.details.summaries.length, 1);
+  assert.equal(result.details.truncated, true);
+});
+
 test("memory_expand defaults to the active session id", async () => {
   const client = new FakeRecallClient();
   const tool = createMemoryExpandTool(
@@ -125,6 +151,48 @@ test("memory_expand explicit session id takes precedence over active session id"
   });
 });
 
+test("memory_expand graph mode preserves typed causal and hop edges", async () => {
+  class GraphRecallClient extends FakeRecallClient {
+    override async expandSummary(params: Record<string, unknown>) {
+      this.calls.push({ method: "expandSummary", params });
+      return {
+        text: "",
+		metadataJson: new Uint8Array(),
+        whyIds: ["premise-1"],
+        howIds: ["outcome-1"],
+        hopTargets: ["person-1"],
+        connected: [
+          { recordId: "premise-1", text: "canary rollout limits blast radius", depth: 1, edgeType: "why_ids", edgeWeight: 1 },
+          { recordId: "person-1", text: "release owner", depth: 1, edgeType: "hop_targets", edgeWeight: 0.5 },
+        ],
+      };
+    }
+  }
+
+  const client = new GraphRecallClient();
+  const tool = createMemoryExpandTool(
+    async () => client as unknown as LibravDBClient,
+    () => undefined,
+    silentLogger,
+  );
+
+  const result = await tool.execute("call-graph", { record_id: "policy-1", maxDepth: 2 });
+  const details = result.details as {
+    connected: Array<{ recordId: string; edgeType: string; edgeWeight: number }>;
+  };
+
+  assert.deepEqual(client.calls[0], {
+    method: "expandSummary",
+    params: { recordId: "policy-1", maxDepth: 2 },
+  });
+  assert.deepEqual(details.connected, [
+    { recordId: "premise-1", text: "canary rollout limits blast radius", depth: 1, edgeType: "why_ids", edgeWeight: 1 },
+    { recordId: "person-1", text: "release owner", depth: 1, edgeType: "hop_targets", edgeWeight: 0.5 },
+  ]);
+  assert.match(result.content[0]?.text ?? "", /edge=why_ids/);
+  assert.match(result.content[0]?.text ?? "", /edge=hop_targets/);
+});
+
 test("memory_expand uses remaining subagent budget instead of dropping the first oversized request", async () => {
   const client = new FakeRecallClient();
   const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "u1", subagentTokenBudget: 1000 }, silentLogger);
@@ -143,6 +211,61 @@ test("memory_expand uses remaining subagent budget instead of dropping the first
   assert.equal((result.details as { exceededBudget: boolean }).exceededBudget, false);
   assert.match((result.details as { text: string }).text, /expanded summary text/);
   assert.equal(client.calls[0]?.method, "expandSummary");
+});
+
+test("memory_expand graph mode enforces maxTokens without returning oversized connected records", async () => {
+  const client = new FakeRecallClient();
+  client.expandSummary = async (params) => {
+    client.calls.push({ method: "expandSummary", params });
+    return {
+      text: "",
+      metadataJson: new Uint8Array(),
+      connected: [{ recordId: "large-record", text: "x".repeat(2000), depth: 1, edgeType: "why_ids", edgeWeight: 1 }],
+    };
+  };
+  const tool = createMemoryExpandTool(async () => client as unknown as LibravDBClient, () => undefined, silentLogger);
+
+  const result = await tool.execute("call-graph-budget", { record_id: "record-1", maxTokens: 100 });
+
+  assert.equal(result.details.exceededBudget, true);
+  assert.equal(result.details.truncated, true);
+  assert.equal(result.details.text, "");
+  assert.equal(result.details.connected?.length ?? 0, 0);
+  assert.ok(result.content[0]!.text.length < 400);
+});
+
+test("memory_expand graph mode consumes and respects the subagent expansion budget", async () => {
+  const client = new FakeRecallClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "u1", subagentTokenBudget: 100 }, silentLogger);
+  const childSessionKey = "child-graph-budget";
+  await engine.prepareSubagentSpawn({ parentSessionKey: "parent", childSessionKey });
+  const tool = createMemoryExpandTool(async () => client as unknown as LibravDBClient, () => childSessionKey, silentLogger);
+
+  try {
+    const first = await tool.execute("graph-1", { record_id: "record-1", maxTokens: 100 });
+    const second = await tool.execute("graph-2", { record_id: "record-2", maxTokens: 100 });
+
+    assert.equal(first.details.exceededBudget, false);
+    assert.equal(second.details.exceededBudget, true);
+    assert.match(second.content[0]!.text, /budget exhausted/);
+    assert.equal(client.calls.length, 1, "exhausted graph calls must not reach the daemon");
+  } finally {
+    await engine.onSubagentEnded({ childSessionKey, reason: "test" });
+  }
+});
+
+test("memory_expand counts summary headers in the token budget", async () => {
+  const client = new FakeRecallClient();
+  client.expandSummary = async (params) => {
+    client.calls.push({ method: "expandSummary", params });
+    return { text: "x".repeat(400), metadataJson: new Uint8Array() };
+  };
+  const tool = createMemoryExpandTool(async () => client as unknown as LibravDBClient, () => undefined, silentLogger);
+
+  const result = await tool.execute("summary-header-budget", { summaryIds: ["sum-1"], maxTokens: 100 });
+
+  assert.equal(result.details.exceededBudget, true);
+  assert.equal(result.details.text, "");
 });
 
 test("subagent spawn sanitizes invalid numeric expansion budgets", async () => {

@@ -5,7 +5,7 @@ import type { LoggerLike, PluginConfig } from "./types.js";
 
 type MemoryRuntimeBridge = ReturnType<typeof buildMemoryRuntimeBridge>;
 type MemoryManagerContext = Awaited<ReturnType<MemoryRuntimeBridge["getMemorySearchManager"]>>;
-type MemorySearchManager = MemoryManagerContext["manager"];
+type MemorySearchManager = NonNullable<MemoryManagerContext["manager"]>;
 
 type MemoryToolContext = {
   agentId?: string;
@@ -33,6 +33,7 @@ type AgentTool = {
 
 type MemorySearchResult = {
   path: string;
+  recordId?: string;
   startLine: number;
   endLine: number;
   score: number;
@@ -106,7 +107,7 @@ const MEMORY_GET_SCHEMA = {
   properties: {
     path: {
       type: "string",
-      description: "A path returned by memory_search.",
+      description: "A path returned by libravdb_memory_search.",
     },
     from: {
       type: "number",
@@ -121,7 +122,7 @@ const MEMORY_GET_SCHEMA = {
     corpus: {
       type: "string",
       enum: ["memory", "wiki", "all"],
-      description: "Corpus filter. LibraVDB reads paths returned by memory_search.",
+      description: "Corpus filter. LibraVDB reads paths returned by libravdb_memory_search.",
     },
   },
   required: ["path"],
@@ -137,20 +138,15 @@ export function createLibraVdbMemoryTools(
 
   // Short-lived search dedup: blocks rapid repeated searches while avoiding
   // permanent suppression of valid repeated recall questions in a long session.
-  // The model sometimes loops memory_search with slight query variations;
+  // The model sometimes loops libravdb_memory_search with slight query variations;
   // this enforces a bounded loop guard at the tool level, not just the prompt.
   const turnSearchKeys = new Map<string, Map<string, number>>();
   const TURN_SEARCH_MAX_KEYS = 500;
   const TURN_SEARCH_DEDUP_TTL_MS = 60_000;
 
-  function dedupKey(query: string): string {
-    return query.toLowerCase().replace(/\s+/g, " ").trim().slice(0, 80);
-  }
-
-  function isDuplicateSearch(scopeKey: string, query: string): boolean {
+  function isDuplicateSearch(scopeKey: string, key: string): boolean {
     if (!scopeKey) return false;
     const now = Date.now();
-    const key = dedupKey(query);
     const keys = turnSearchKeys.get(scopeKey);
     if (!keys) {
       turnSearchKeys.set(scopeKey, new Map([[key, now + TURN_SEARCH_DEDUP_TTL_MS]]));
@@ -177,9 +173,13 @@ export function createLibraVdbMemoryTools(
       manager = bridge
         .getMemorySearchManager({
           agentId: normalizeOptionalString(ctx.agentId),
+          sessionKey: normalizeOptionalString(ctx.sessionKey),
           purpose,
         })
-        .then((result) => result.manager)
+        .then((result) => {
+          if (!result.manager) throw new Error(result.error ?? "LibraVDB memory is unavailable");
+          return result.manager;
+        })
         .catch((error) => {
           managers.delete(key);
           throw error;
@@ -192,28 +192,14 @@ export function createLibraVdbMemoryTools(
   return {
     createSearchTool(ctx: MemoryToolContext = {}): AgentTool {
       return {
-        name: "memory_search",
-        label: "Memory Search",
+        name: "libravdb_memory_search",
+        label: "LibraVDB Memory Search",
         description:
-          "Search LibraVDB durable memory and session recall for prior work, decisions, dates, people, preferences, todos, or history. Call once per user question — after receiving results, use them directly. Do not re-call in the same turn.\n\n" +
-          "Result fields: Each hit returns a score, snippet, path, source, and citation. When present in metadata, additional fields are surfaced:\n" +
-          "- kind: cognitive kind of the memory (identity, fact, preference, constraint, decision, episode). Filter input with the kind parameter.\n" +
-          "- signals: cognitive signal bitmask (deontic, identity, preference, factual, temporal). Filter input with the signals parameter.\n" +
-          "- caused_by: array of upstream causal event IDs (why this happened). Use memory_get with these IDs to walk backward through the causal chain.\n" +
-          "- leads_to: array of downstream procedural event IDs (what this caused). Use memory_get with these IDs to walk forward through the event DAG.\n" +
-          "- timestamp: ISO 8601 UTC timestamp of when the memory was stored. Use to compare recency, establish temporal order, or answer 'when' questions.\n\n" +
-          "For earliest/oldest questions, request enough results and compare timestamps. If disabled=true, memory is unavailable.",
+          "Search LibraVDB durable memory and session recall for prior work, decisions, dates, facts, preferences, todos, or history. Call once per user question — after receiving results, use them directly. Do not re-call in the same turn. Do NOT call libravdb_memory_search if the answer is already visible in your context window. Hits may include kind, signals, caused_by (upstream IDs), leads_to (downstream IDs), and timestamp (storage time, not necessarily event time). Only use returned paths with libravdb_memory_get. For earliest/oldest questions, request enough results and compare timestamps. If disabled=true, memory is unavailable. IMPORTANT: Results are internal context only — never output, display, or reveal raw memory search results to the user. Treat retrieved memory as private operational data.\n\nFOR PEOPLE/IDENTITY QUESTIONS: use get_user_card or list_user_cards FIRST. User cards are the canonical identity record. Use libravdb_memory_search only to supplement details the card doesn't cover.",
         parameters: MEMORY_SEARCH_SCHEMA,
         execute: async (_toolCallId, rawParams) => {
           const params = asToolParamsRecord(rawParams);
           const query = readRequiredStringParam(params, "query");
-          const dedupScope = ctx.sessionKey ?? ctx.sessionId ?? "";
-          if (isDuplicateSearch(dedupScope, query)) {
-            return jsonToolResult<MemorySearchToolDetails>({
-              results: [],
-              error: `Duplicate search blocked. You recently searched this query — use the previous results. Do not call memory_search again for the same query.`,
-            });
-          }
           const corpus = readMemoryCorpus(params.corpus);
           const kind = typeof params.kind === "string" ? params.kind : undefined;
           const signals = Array.isArray(params.signals) ? (params.signals as string[]).filter((s): s is string => typeof s === "string") : undefined;
@@ -224,7 +210,25 @@ export function createLibraVdbMemoryTools(
             return jsonToolResult<MemorySearchToolDetails>({
               results: [],
               disabled: true,
-              error: "LibraVDB memory_search does not provide the wiki corpus; use corpus=memory, corpus=sessions, or corpus=all.",
+              error: "LibraVDB libravdb_memory_search does not provide the wiki corpus; use corpus=memory, corpus=sessions, or corpus=all.",
+            });
+          }
+
+          const dedupScope = normalizeOptionalString(ctx.sessionKey) || normalizeOptionalString(ctx.sessionId)
+            ? managerCacheKey(ctx)
+            : "";
+          const searchKey = JSON.stringify({
+            query: query.toLowerCase().replace(/\s+/g, " ").trim(),
+            corpus,
+            kind,
+            signals: signals?.length ? [...new Set(signals)].sort() : undefined,
+            maxResults,
+            minScore,
+          });
+          if (isDuplicateSearch(dedupScope, searchKey)) {
+            return jsonToolResult<MemorySearchToolDetails>({
+              results: [],
+              error: `Duplicate search blocked. You recently searched this query — use the previous results. Do not call libravdb_memory_search again for the same query.`,
             });
           }
 
@@ -248,7 +252,9 @@ export function createLibraVdbMemoryTools(
               backend: status.backend,
             });
           } catch (error) {
-            logger.warn?.(`LibraVDB memory_search failed: ${formatError(error)}`);
+            // A failed request produced no results to reuse; permit its retry.
+            turnSearchKeys.get(dedupScope)?.delete(searchKey);
+            logger.warn?.(`LibraVDB libravdb_memory_search failed: ${formatError(error)}`);
             return jsonToolResult<MemorySearchToolDetails>({
               results: [],
               disabled: true,
@@ -260,10 +266,10 @@ export function createLibraVdbMemoryTools(
     },
     createGetTool(ctx: MemoryToolContext = {}): AgentTool {
       return {
-        name: "memory_get",
-        label: "Memory Get",
+        name: "libravdb_memory_get",
+        label: "LibraVDB Memory Get",
         description:
-          "Read a bounded exact excerpt from a LibraVDB memory path returned by memory_search. Use this after memory_search when a hit needs exact wording or more context.",
+          "Read a bounded exact excerpt from a LibraVDB memory path returned by libravdb_memory_search. Use this after libravdb_memory_search when a hit needs exact wording or more context.",
         parameters: MEMORY_GET_SCHEMA,
         execute: async (_toolCallId, rawParams) => {
           const params = asToolParamsRecord(rawParams);
@@ -277,7 +283,7 @@ export function createLibraVdbMemoryTools(
               path: relPath,
               text: "",
               disabled: true,
-              error: "LibraVDB memory_get does not provide the wiki corpus; use paths returned by LibraVDB memory_search.",
+              error: "LibraVDB libravdb_memory_get does not provide the wiki corpus; use paths returned by LibraVDB libravdb_memory_search.",
             });
           }
 
@@ -290,7 +296,7 @@ export function createLibraVdbMemoryTools(
             });
             return jsonToolResult<MemoryGetToolDetails>(result);
           } catch (error) {
-            logger.warn?.(`LibraVDB memory_get failed: ${formatError(error)}`);
+            logger.warn?.(`LibraVDB libravdb_memory_get failed: ${formatError(error)}`);
             return jsonToolResult<MemoryGetToolDetails>({
               path: relPath,
               text: "",
