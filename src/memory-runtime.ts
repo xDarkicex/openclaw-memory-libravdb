@@ -1,10 +1,12 @@
-import type { ClientGetter } from "./plugin-runtime.js";
+import type { ClientGetter, ClientScope } from "./plugin-runtime.js";
+import { createAgentExclusionGuard } from "./agent-exclusion.js";
 import type { LibravDBClient } from "./libravdb-client.js";
 import { resolveDurableNamespace, resolveUserCollection } from "./memory-scopes.js";
 import { resolveIdentity } from "./identity.js";
 import { detectDreamQuerySignal, resolveDreamCollection } from "./dream-routing.js";
 import type { PluginConfig, LoggerLike } from "./types.js";
 import type { SearchResult as ProtoSearchResult } from "@xdarkicex/libravdb-contracts";
+import { searchResultKey, searchResultPath, type RoutedSearchResult } from "./record-reference.js";
 
 type MemorySearchParams = {
   query?: string;
@@ -42,9 +44,13 @@ type MemoryRuntimeStatus = {
 };
 
 export function buildMemoryRuntimeBridge(getClient: ClientGetter, cfg: PluginConfig) {
+  const agentExclusions = createAgentExclusionGuard(cfg);
   return {
-    async getMemorySearchManager(params: { agentId?: string; purpose?: string } = {}) {
-      const status = await readStatus(getClient, params.purpose);
+    async getMemorySearchManager(params: { agentId?: string; sessionKey?: string; purpose?: string } = {}) {
+      if (agentExclusions.isExcluded(params)) {
+        return { manager: null, error: "LibraVDB memory is disabled for this agent by excludeAgents" };
+      }
+      const status = await readStatus(getClient, params.purpose, params);
       return {
         manager: createMemorySearchManager(getClient, cfg, params, status),
       };
@@ -80,8 +86,8 @@ function createMemorySearchManager(
 
   return {
     async search(queryOrParams: string | MemorySearchParams = {}, opts: MemorySearchParams = {}) {
-      const legacyCall = typeof queryOrParams === "string";
-      const params = legacyCall
+      const stringCall = typeof queryOrParams === "string";
+      const params = stringCall
         ? {
             query: queryOrParams,
             limit: opts.limit ?? opts.k ?? opts.maxResults ?? opts.topK,
@@ -92,11 +98,13 @@ function createMemorySearchManager(
             userId: opts.userId,
             agentId: opts.agentId,
             context: opts.context,
+            kind: opts.kind,
+            signals: opts.signals,
           }
         : queryOrParams;
       const queryText = firstString(params.query, params.text, params.input, params.q);
       if (!queryText) {
-        return legacyCall ? { results: [], error: "Missing query text for LibraVDB memory search" } : [];
+        return [];
       }
 
       const dreamQuery = detectDreamQuerySignal(queryText);
@@ -114,36 +122,50 @@ function createMemorySearchManager(
       });
       const k = normalizePositiveInteger(params.k, params.limit, params.maxResults, params.topK, cfg.topK, 8);
       const minScore = normalizeNumber(params.minScore);
-      const client = await getClient();
+      const client = await getClient({
+        agentId: firstString(params.agentId, params.context?.agentId, defaults.agentId),
+        sessionKey: firstString(params.sessionKey, params.context?.sessionKey),
+        sessionId,
+      });
 
-      const result = dreamQuery.active && cfg.crossSessionRecall !== false && searchCorpus !== "sessions"
-        ? await client.searchText({
-            collection: resolveDreamCollection(userId),
-            text: queryText,
+      const dreamCollection = dreamQuery.active && cfg.crossSessionRecall !== false && searchCorpus !== "sessions"
+        ? resolveDreamCollection(userId)
+        : undefined;
+      const normalSearch = searchResolvedCollections(
+        client,
+        cfg,
+        userId,
+        sessionId,
+        queryText,
+        k,
+        searchCorpus,
+        params.kind,
+        params.signals,
+      );
+      const result = dreamCollection
+        ? mergeSearchResults(
+            await Promise.all([
+              normalSearch,
+              client.searchText({
+                collection: dreamCollection,
+                text: queryText,
+                k,
+                kind: params.kind || undefined,
+                signals: params.signals && params.signals.length > 0 ? params.signals : undefined,
+              }),
+            ]),
             k,
-          })
-        : await searchResolvedCollections(client, cfg, userId, sessionId, queryText, k, searchCorpus, params.kind, params.signals);
+          )
+        : await normalSearch;
       const filteredResults =
         minScore === undefined
           ? result.results
           : result.results.filter((item) => item.score >= minScore);
 
-      const legacyResults = filteredResults.map((item) => {
-        const meta = parseMetadataJson(item);
-        const text = resolveSearchResultText(item, meta);
-        return {
-          ...item,
-          text,
-          content: text,
-        };
-      });
-      if (legacyCall) {
-        return { results: legacyResults };
-      }
+      // Both host string calls and plugin object calls use OpenClaw memory hits.
       const memoryResults = filteredResults.map((item) => {
         const meta = parseMetadataJson(item);
-        const collection = typeof meta.collection === "string" ? meta.collection : "memory";
-        const relPath = encodeSearchResultPath(collection, item.id);
+        const relPath = searchResultPath(item);
         const text = resolveSearchResultText(item, meta);
         returnedSearchPaths.set(relPath, text);
         return toMemorySearchResult(item, meta, text);
@@ -168,7 +190,7 @@ function createMemorySearchManager(
       return { ingested: false, delegatedToContextEngine: true };
     },
     async sync(_params?: { reason?: string; force?: boolean }) {
-      cachedStatus = await readStatus(getClient, defaults.purpose);
+      cachedStatus = await readStatus(getClient, defaults.purpose, defaults);
       return { synced: true, delegatedToContextEngine: true };
     },
     status() {
@@ -226,6 +248,24 @@ async function searchResolvedCollections(
       });
 }
 
+function mergeSearchResults(
+  responses: Array<{ results: ProtoSearchResult[] }>,
+  limit: number,
+): { results: ProtoSearchResult[] } {
+  const seenIds = new Set<string>();
+  const results = responses
+    .flatMap((response) => response.results)
+    .sort((left, right) => right.score - left.score)
+    .filter((item) => {
+      const key = searchResultKey(item);
+      if (seenIds.has(key)) return false;
+      seenIds.add(key);
+      return true;
+    })
+    .slice(0, limit);
+  return { results };
+}
+
 function resolveSearchCollections(
   cfg: PluginConfig,
   userId: string,
@@ -236,13 +276,13 @@ function resolveSearchCollections(
     return sessionId ? [resolveSessionSearchCollection(cfg, sessionId)] : [];
   }
 
+  if (cfg.crossSessionRecall === false) {
+    return corpus === "all" && sessionId ? [resolveSessionSearchCollection(cfg, sessionId)] : [];
+  }
+
   const durableCollections = [resolveUserCollection(userId), "global"];
   if (corpus === "memory") {
     return durableCollections;
-  }
-
-  if (cfg.crossSessionRecall === false) {
-    return sessionId ? [resolveSessionSearchCollection(cfg, sessionId)] : [];
   }
 
   if (!sessionId) {
@@ -282,7 +322,10 @@ function normalizeSearchCorpus(value: unknown): "all" | "memory" | "sessions" {
 function parseMetadataJson(item: { metadataJson?: Uint8Array }): Record<string, unknown> {
   if (item.metadataJson && item.metadataJson.length > 0) {
     try {
-      return JSON.parse(new TextDecoder().decode(item.metadataJson));
+      const parsed = JSON.parse(new TextDecoder().decode(item.metadataJson)) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
     } catch (e) {
       // ignore
     }
@@ -301,32 +344,30 @@ function resolveSearchResultText(
 }
 
 function toMemorySearchResult(
-  item: ProtoSearchResult,
+  item: RoutedSearchResult,
   meta: Record<string, unknown> = parseMetadataJson(item),
   text = resolveSearchResultText(item, meta),
 ) {
   const collection = typeof meta.collection === "string" ? meta.collection : "memory";
   return {
-    path: encodeSearchResultPath(collection, item.id),
+    path: searchResultPath(item),
+    ...(item.sourceTenant === undefined ? {} : { recordId: searchResultPath(item) }),
     startLine: 1,
     endLine: Math.max(1, text.split("\n").length),
     score: item.score,
     snippet: text,
-    source: collection.startsWith("session:") || collection.startsWith("session_") ? "sessions" : "memory",
-    citation: `${collection}:${item.id}`,
+    source: collection.startsWith("session:") || collection.startsWith("session_") ? "sessions" as const : "memory" as const,
+    citation: item.sourceTenant === undefined ? `${collection}:${item.id}` : searchResultPath(item),
   };
-}
-
-function encodeSearchResultPath(collection: string, id: string): string {
-  return `${encodeURIComponent(collection)}::${encodeURIComponent(id)}`;
 }
 
 async function readStatus(
   getClient: ClientGetter,
   purpose: string | undefined,
+  scope: ClientScope,
 ): Promise<MemoryRuntimeStatus & Record<string, unknown>> {
   try {
-    const client = await getClient();
+    const client = await getClient(scope);
     const status = await client.status({});
     return {
       ...status,

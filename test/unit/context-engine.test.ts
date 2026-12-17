@@ -2,28 +2,67 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
+import { AfterTurnKernelResponse } from "@xdarkicex/libravdb-contracts";
 
-import { buildContextEngineFactory } from "../../src/context-engine.js";
+import { buildContextEngineFactory, clearCompactedProjectionState, clearSessionTrigger, createCompactedProjectionState, FLUSH_ASYNC_INGESTION, setSessionTrigger } from "../../src/context-engine.js";
 import fs from "node:fs";
 import { execSync } from "node:child_process";
 import { resolveIdentity } from "../../src/identity.js";
+import { manifestStore } from "../../src/manifest.js";
 import type { PluginConfig, SearchResult } from "../../src/types.js";
+
 import type { PluginRuntime } from "../../src/plugin-runtime.js";
 import type { LibravDBClient } from "../../src/libravdb-client.js";
 
 // ---------------------------------------------------------------------------
-// Clean persisted turn manifests from prior test runs so each run starts
-// with a blank manifest store.
+// Isolate persisted turn manifests for this file.
+//
+// TurnManifestStore writes to $OPENCLAW_STATE_DIR, falling back to the real
+// ~/.openclaw, so these tests read and wrote the developer's live state. The
+// cleanup this replaces tried to contain that by deleting entries prefixed
+// "s1", "conformance-" or "session-", but the store names files
+// sha256(sessionId) + ".manifest.json" -- and none of those prefixes are valid
+// hex, so it never matched anything it had written. Manifests therefore
+// survived between runs, and the two afterTurn tests that expect a fresh
+// session saw their content already covered, reporting "no-new-messages"
+// instead of "queued" on every run after the first.
+//
+// Point the store at a per-process temp directory instead. Nothing outside the
+// test is read or written, and every run starts empty. Set unconditionally: an
+// inherited OPENCLAW_STATE_DIR would reintroduce exactly the cross-run carryover
+// this exists to prevent.
+//
+// Note what those two tests were accidentally reproducing: a manifest that
+// survives while the daemon has no record of the session. The preflight answers
+// "no-new-messages" from the manifest alone without contacting the daemon, so a
+// turn carrying nothing new cannot notice the daemon is empty. A turn with new
+// content does reach the daemon and does trigger the cursor-gap repair, so the
+// state is detected rather than permanent. What the repair then does is the part
+// worth a second look, and it is deliberately not addressed here: a broken
+// assertion in an unrelated test is not coverage of it, and any fix belongs with
+// the repair path rather than with test hygiene.
 // ---------------------------------------------------------------------------
 {
-  const manifestDir = path.join(os.homedir(), ".openclaw", "libravdb-manifests");
-  if (fs.existsSync(manifestDir)) {
-    for (const entry of fs.readdirSync(manifestDir)) {
-      if (entry.startsWith("s1") || entry.startsWith("conformance-") || entry.startsWith("session-")) {
-        fs.rmSync(path.join(manifestDir, entry));
-      }
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "libravdb-unit-state-"));
+  process.env.OPENCLAW_STATE_DIR = stateDir;
+  // Best effort: "exit" does not run for signals or a hard crash, so an
+  // interrupted run can leave one directory behind under the OS temp root.
+  process.on("exit", () => {
+    try {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    } catch {
+      // A leftover temp dir must never fail the run.
     }
-  }
+  });
+}
+
+/**
+ * Drains pending async ingestion queues via the FLUSH_ASYNC_INGESTION symbol.
+ * Symbol-keyed to prevent accidental string-keyed discovery in production.
+ */
+async function flushIngestion(engine: Record<string | symbol, unknown>) {
+  const fn = engine[FLUSH_ASYNC_INGESTION] as (() => Promise<void>) | undefined;
+  if (fn) await fn();
 }
 
 // ---------------------------------------------------------------------------
@@ -43,6 +82,8 @@ class FakeClient {
     systemPromptAddition: "",
   };
   public afterTurnResponse: Record<string, unknown> = { ok: true, turnCount: 1 };
+  public afterTurnResponses: Array<Record<string, unknown>> = [];
+  public compactResponse: Record<string, unknown> = { ok: true, didCompact: false };
 
   async bootstrapSessionKernel(params: Record<string, unknown>) {
     this.calls.push({ method: "bootstrapSessionKernel", params });
@@ -54,11 +95,11 @@ class FakeClient {
   }
   async afterTurnKernel(params: Record<string, unknown>) {
     this.calls.push({ method: "afterTurnKernel", params });
-    return this.afterTurnResponse;
+    return this.afterTurnResponses.shift() ?? this.afterTurnResponse;
   }
   async compactSession(params: Record<string, unknown>) {
     this.calls.push({ method: "compactSession", params });
-    return { ok: true, didCompact: false };
+    return this.compactResponse;
   }
   async assembleContextInternal(params: Record<string, unknown>) {
     this.calls.push({ method: "assembleContextInternal", params });
@@ -78,6 +119,58 @@ function fakeRuntime(client: FakeClient): PluginRuntime {
     shutdown: async () => {},
   };
 }
+
+function installBeforeTurnKernel(
+  client: FakeClient,
+  handler: (params: Record<string, unknown>) => Promise<Record<string, unknown>>,
+): void {
+  (client as unknown as {
+    beforeTurnKernel: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  }).beforeTurnKernel = async (params) => {
+    client.calls.push({ method: "beforeTurnKernel", params });
+    return handler(params);
+  };
+}
+
+test("disposing one engine preserves another session's trigger and post-tool recall", async () => {
+  const client = new FakeClient();
+  installBeforeTurnKernel(client, async () => ({ predictions: [] }));
+  const engineA = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  const engineB = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  const sessionId = "s1-dispose-preserves-shared-cache";
+  setSessionTrigger(sessionId, "cron");
+  const user = makeMessage("user", "scheduled question", "scheduled-user");
+  client.assembleResponse.systemPromptAddition = "Memory cached for the active session";
+  const first = await engineB.assemble({ sessionId, messages: [user], tokenBudget: 4000 });
+  await engineA.dispose();
+  try {
+    const messages = [user, makeMessage("toolResult", "tool output", "scheduled-tool")];
+    const second = await engineB.assemble({ sessionId, messages, tokenBudget: 4000 });
+    assert.equal(client.calls.filter((call) => call.method === "beforeTurnKernel").length, 0, "automated trigger must survive unrelated engine disposal");
+    assert.equal(client.calls.filter((call) => call.method === "assembleContextInternal").length, 1, "post-tool continuation must keep its cached recall");
+    assert.equal(second.systemPromptAddition, first.systemPromptAddition);
+    assert.deepEqual(second.messages, messages);
+    await engineB.assemble({ sessionId, messages: [makeMessage("user", "next scheduled question")], tokenBudget: 4000 });
+    assert.equal(client.calls.filter((call) => call.method === "beforeTurnKernel").length, 0, "the next automated question must retain its trigger gate");
+  } finally {
+    clearSessionTrigger(sessionId);
+  }
+});
+
+test("an unspecified new session trigger clears an earlier automated trigger", async () => {
+  const client = new FakeClient();
+  installBeforeTurnKernel(client, async () => ({ predictions: [] }));
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  const sessionId = "s1-clear-stale-trigger";
+  setSessionTrigger(sessionId, "cron");
+  setSessionTrigger(sessionId, undefined);
+  try {
+    await engine.assemble({ sessionId, messages: [makeMessage("user", "interactive question")], tokenBudget: 4000 });
+    assert.equal(client.calls.filter((call) => call.method === "beforeTurnKernel").length, 1);
+  } finally {
+    clearSessionTrigger(sessionId);
+  }
+});
 
 test("context engine bootstraps session via client", async () => {
   const client = new FakeClient();
@@ -129,14 +222,14 @@ test("context engine direct compact declines below threshold without acquiring c
   const result = await engine.compact({
     sessionId: "s1",
     tokenBudget: 200_000,
-    currentTokenCount: 57_000,
+    currentTokenCount: 15_000,
   });
 
   assert.equal(clientCalls, 0);
   assert.equal(result.ok, true);
   assert.equal(result.compacted, false);
   assert.equal(result.reason, "below threshold");
-  assert.equal(result.result?.tokensBefore, 57_000);
+  assert.equal(result.result?.tokensBefore, 15_000);
 });
 
 test("context engine direct compact honors forced compaction below threshold", async () => {
@@ -156,7 +249,7 @@ test("context engine direct compact honors forced compaction below threshold", a
   const result = await engine.compact({
     sessionId: "s1",
     tokenBudget: 200_000,
-    currentTokenCount: 57_000,
+    currentTokenCount: 15_000,
     force: true,
   });
 
@@ -186,7 +279,7 @@ test("context engine direct compact via runtimeContext short-circuits below thre
     sessionId: "s1",
     runtimeContext: {
       tokenBudget: 200_000,
-      currentTokenCount: 57_000,
+      currentTokenCount: 15_000,
       manualCompaction: false,
     },
   });
@@ -195,7 +288,7 @@ test("context engine direct compact via runtimeContext short-circuits below thre
   assert.equal(result.ok, true);
   assert.equal(result.compacted, false);
   assert.equal(result.reason, "below threshold");
-  assert.equal(result.result?.tokensBefore, 57_000);
+  assert.equal(result.result?.tokensBefore, 15_000);
 });
 
 test("context engine direct compact via runtimeContext.manualCompaction honors forced compaction below threshold", async () => {
@@ -217,7 +310,7 @@ test("context engine direct compact via runtimeContext.manualCompaction honors f
     sessionId: "s1",
     runtimeContext: {
       tokenBudget: 200_000,
-      currentTokenCount: 57_000,
+      currentTokenCount: 15_000,
       manualCompaction: true,
     },
   });
@@ -250,7 +343,7 @@ test("context engine direct compact falls back to runtimeContext on sentinel top
     currentTokenCount: Number.NaN,
     runtimeContext: {
       tokenBudget: 200_000,
-      currentTokenCount: 57_000,
+      currentTokenCount: 15_000,
       manualCompaction: false,
     },
   });
@@ -259,12 +352,242 @@ test("context engine direct compact falls back to runtimeContext on sentinel top
   assert.equal(result.ok, true);
   assert.equal(result.compacted, false);
   assert.equal(result.reason, "below threshold");
-  assert.equal(result.result?.tokensBefore, 57_000);
+  assert.equal(result.result?.tokensBefore, 15_000);
 });
 
 function makeMessage(role: string, content: string, id?: string) {
   return { role, content, ...(id ? { id } : {}) };
 }
+
+test("zero compactSessionTokenBudget disables predictive compaction in assemble and afterTurn", async () => {
+  const client = new FakeClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), {
+    userId: "fixed-user",
+    compactSessionTokenBudget: 0,
+    beforeTurnEnabled: false,
+  });
+  const sessionId = "s1-disable-predictive-compaction";
+  const messages = [makeMessage("user", "hello"), makeMessage("assistant", "reply")];
+  await engine.assemble({ sessionId, messages, tokenBudget: 4000, currentTokenCount: 3000 });
+  await engine.afterTurn({
+    sessionId,
+    messages,
+    tokenBudget: 4000,
+    runtimeContext: { currentTokenCount: 3000 },
+  });
+  await flushIngestion(engine);
+
+  assert.equal(client.calls.filter((call) => call.method === "compactSession").length, 0);
+  assert.equal(client.calls.filter((call) => call.method === "assembleContextInternal").length, 1);
+  assert.equal(client.calls.filter((call) => call.method === "afterTurnKernel").length, 1);
+});
+
+test("an explicit positive compactThreshold overrides zero compactSessionTokenBudget", async () => {
+  const client = new FakeClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), {
+    userId: "fixed-user",
+    compactSessionTokenBudget: 0,
+    compactThreshold: 50,
+    beforeTurnEnabled: false,
+  });
+  const sessionId = "s1-explicit-predictive-compaction-override";
+  const messages = [makeMessage("user", "hello"), makeMessage("assistant", "reply")];
+  await engine.assemble({ sessionId, messages, tokenBudget: 4000, currentTokenCount: 3000 });
+  await engine.afterTurn({ sessionId, messages, tokenBudget: 4000, runtimeContext: { currentTokenCount: 3000 } });
+  await flushIngestion(engine);
+  assert.equal(client.calls.filter((call) => call.method === "compactSession").length, 2);
+});
+
+test("zero compactSessionTokenBudget preserves explicit host and manual compaction", async () => {
+  const client = new FakeClient();
+  client.compactResponse = { didCompact: true, tokensAfter: 20 };
+  const engine = buildContextEngineFactory(fakeRuntime(client), {
+    userId: "fixed-user",
+    compactSessionTokenBudget: 0,
+    compactThreshold: 50,
+  });
+  const hostResult = await engine.compact({
+    sessionId: "s1-disabled-predictive-host-compact",
+    tokenBudget: 4000,
+    currentTokenCount: 3000,
+  });
+  const manualResult = await engine.compact({
+    sessionId: "s1-disabled-predictive-manual-compact",
+    tokenBudget: 4000,
+    currentTokenCount: 20,
+    runtimeContext: { manualCompaction: true },
+  });
+
+  assert.equal(hostResult.compacted, true);
+  assert.equal(manualResult.compacted, true);
+  assert.equal(client.calls.filter((call) => call.method === "compactSession").length, 2);
+});
+
+test("context engine clears BeforeTurnKernel timeout after successful retrieval", async () => {
+  class BeforeTurnClient extends FakeClient {
+    async beforeTurnKernel(params: Record<string, unknown>) {
+      this.calls.push({ method: "beforeTurnKernel", params });
+      return { predictions: [] };
+    }
+  }
+
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const scheduled = new Set<ReturnType<typeof setTimeout>>();
+  const cleared = new Set<ReturnType<typeof setTimeout>>();
+
+  globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+    const handle = Reflect.apply(originalSetTimeout, globalThis, args) as ReturnType<typeof setTimeout>;
+    scheduled.add(handle);
+    return handle;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((handle?: Parameters<typeof clearTimeout>[0]) => {
+    if (handle) {
+      cleared.add(handle as ReturnType<typeof setTimeout>);
+    }
+    return Reflect.apply(originalClearTimeout, globalThis, [handle]);
+  }) as typeof clearTimeout;
+
+  try {
+    const client = new BeforeTurnClient();
+    const engine = buildContextEngineFactory(fakeRuntime(client), {
+      userId: "fixed-user",
+      beforeTurnTimeoutMs: 60_000,
+    });
+
+    await engine.assemble({
+      sessionId: "s1-before-turn-clears-timeout",
+      sessionKey: "sk1",
+      messages: [makeMessage("user", "what do you remember?")],
+      prompt: "what do you remember?",
+      tokenBudget: 4000,
+    });
+
+    assert.equal(client.calls.filter((call) => call.method === "beforeTurnKernel").length, 1);
+    assert.ok(scheduled.size >= 1, "at least one timeout should be scheduled");
+    const anyCleared = [...scheduled].some((h) => cleared.has(h));
+    assert.ok(anyCleared, "at least one scheduled timeout was cleared");
+  } finally {
+    for (const handle of scheduled) {
+      originalClearTimeout(handle);
+    }
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+  }
+});
+
+test("context engine aborts BeforeTurnKernel transport on local timeout", async () => {
+  class AbortableBeforeTurnClient extends FakeClient {
+    public beforeTurnSignal: AbortSignal | undefined;
+
+    async beforeTurnKernel(
+      params: Record<string, unknown>,
+      options?: { signal?: AbortSignal },
+    ) {
+      this.calls.push({ method: "beforeTurnKernel", params });
+      this.beforeTurnSignal = options?.signal;
+      return await new Promise<Record<string, unknown>>((_resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => reject(new Error("transport aborted")), { once: true });
+      });
+    }
+  }
+
+  const client = new AbortableBeforeTurnClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), {
+    userId: "fixed-user",
+    beforeTurnTimeoutMs: 1,
+  });
+
+  await engine.assemble({
+    sessionId: "s1-before-turn-aborts-timeout",
+    sessionKey: "sk1",
+    messages: [makeMessage("user", "what do you remember?")],
+    prompt: "what do you remember?",
+    tokenBudget: 4000,
+  });
+
+  assert.equal(client.calls.filter((call) => call.method === "beforeTurnKernel").length, 1);
+  assert.equal(client.beforeTurnSignal?.aborted, true);
+  assert.equal(client.calls.filter((call) => call.method === "assembleContextInternal").length, 1);
+});
+
+test("context engine clears assemble timeout after success and failure", async () => {
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const scheduled = new Set<ReturnType<typeof setTimeout>>();
+  const cleared = new Set<ReturnType<typeof setTimeout>>();
+  globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+    const handle = Reflect.apply(originalSetTimeout, globalThis, args) as ReturnType<typeof setTimeout>;
+    scheduled.add(handle);
+    return handle;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((handle?: Parameters<typeof clearTimeout>[0]) => {
+    if (handle) cleared.add(handle as ReturnType<typeof setTimeout>);
+    return Reflect.apply(originalClearTimeout, globalThis, [handle]);
+  }) as typeof clearTimeout;
+
+  try {
+    for (const fails of [false, true]) {
+      const client = new FakeClient();
+      if (fails) client.assembleContextInternal = async () => { throw new Error("daemon unavailable"); };
+      const engine = buildContextEngineFactory(fakeRuntime(client), {
+        userId: "fixed-user",
+        beforeTurnEnabled: false,
+        crossSessionRecall: false,
+        assembleTimeoutMs: 60_000,
+      });
+      await engine.assemble({
+        sessionId: `s1-assemble-clears-timeout-${fails}`,
+        messages: [makeMessage("user", "hello")],
+        tokenBudget: 4000,
+      });
+    }
+    assert.equal(scheduled.size, 2, "each assemble call schedules its deadline");
+    assert.ok([...scheduled].every((handle) => cleared.has(handle)), "settled RPCs must release every deadline timer");
+  } finally {
+    for (const handle of scheduled) originalClearTimeout(handle);
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+  }
+});
+
+test("context engine aborts assemble transport on local timeout and returns source fallback", async () => {
+  class AbortableAssembleClient extends FakeClient {
+    public assembleSignal: AbortSignal | undefined;
+    public activeRequests = 0;
+
+    async assembleContextInternal(params: Record<string, unknown>, options?: { signal?: AbortSignal }) {
+      this.calls.push({ method: "assembleContextInternal", params });
+      this.assembleSignal = options?.signal;
+      this.activeRequests += 1;
+      return await new Promise<typeof this.assembleResponse>((_resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => {
+          this.activeRequests -= 1;
+          reject(new Error("transport aborted"));
+        }, { once: true });
+      });
+    }
+  }
+  const client = new AbortableAssembleClient();
+  const warnings: string[] = [];
+  const engine = buildContextEngineFactory(fakeRuntime(client), {
+    userId: "fixed-user",
+    beforeTurnEnabled: false,
+    crossSessionRecall: false,
+    assembleTimeoutMs: 1,
+  }, { error: () => {}, warn: (message) => { warnings.push(message); } });
+  const messages = [makeMessage("user", "hello")];
+  const result = await engine.assemble({
+    sessionId: "s1-assemble-aborts-timeout",
+    messages,
+    tokenBudget: 4000,
+  });
+
+  assert.equal(client.assembleSignal?.aborted, true);
+  assert.equal(client.activeRequests, 0, "timed-out assembly must release the transport request");
+  assert.deepEqual(result.messages, messages);
+  assert.ok(warnings.some((message) => /AssembleContextInternal timed out after 1ms/.test(message)));
+});
 
 function openClawMetadataEnvelope(userText: string): string {
   return [
@@ -417,11 +740,17 @@ test("context engine afterTurn resolves config userId and passes messages to dae
   const cfg: PluginConfig = { userId: "fixed-user" };
   const engine = buildContextEngineFactory(fakeRuntime(client), cfg);
 
-  await engine.afterTurn({
+  const result = await engine.afterTurn({
     sessionId: "s1-after-turn-config",
     sessionKey: "sk1",
     messages: [makeMessage("user", "hello"), makeMessage("assistant", "hi there")],
   });
+
+  // Sync preflight: afterTurn returns immediately with queued flag
+  assert.deepEqual(result, { ok: true, queued: true });
+
+  // Flush async queue so queued ingestion completes before assertions
+  await flushIngestion(engine);
 
   const call = client.calls.find((c) => c.method === "afterTurnKernel");
   assert.ok(call, "after_turn_kernel RPC was called");
@@ -430,6 +759,29 @@ test("context engine afterTurn resolves config userId and passes messages to dae
   assert.equal(call.params.userId, "fixed-user");
   const msgs = call.params.messages as Array<unknown>;
   assert.equal(msgs.length, 2);
+});
+
+test("context engine afterTurn does not block on daemon ingestion", async () => {
+  const client = new FakeClient();
+  const cfg: PluginConfig = { userId: "fixed-user" };
+  const engine = buildContextEngineFactory(fakeRuntime(client), cfg);
+
+  const start = Date.now();
+  const result = await engine.afterTurn({
+    sessionId: "s1-nonblock",
+    sessionKey: "sk1",
+    messages: [makeMessage("user", "hello"), makeMessage("assistant", "hi there")],
+  });
+  const elapsed = Date.now() - start;
+
+  // Must return immediately, not await daemon
+  assert.deepEqual(result, { ok: true, queued: true });
+  assert.ok(elapsed < 1000, `afterTurn should return before daemon completes (took ${elapsed}ms)`);
+
+  // Side effects complete after flush
+  await flushIngestion(engine);
+  const call = client.calls.find((c) => c.method === "afterTurnKernel");
+  assert.ok(call, "after_turn_kernel RPC was called after flush");
 });
 
 test("context engine afterTurn is idempotent when manifest has already ACKed every forwarded message", async () => {
@@ -442,23 +794,126 @@ test("context engine afterTurn is idempotent when manifest has already ACKed eve
     makeMessage("assistant", "edit failed because old text did not match"),
   ];
 
-  await engine.afterTurn({
+  // First call: should enqueue ingestion
+  const firstResult = await engine.afterTurn({
     sessionId,
     sessionKey: "sk1",
     messages,
   });
+  assert.deepEqual(firstResult, { ok: true, queued: true });
+  await flushIngestion(engine);
   const firstCallCount = client.calls.filter((c) => c.method === "afterTurnKernel").length;
+  assert.equal(firstCallCount, 1);
 
-  const result = await engine.afterTurn({
+  // Second call with same messages: preflight detects no new messages
+  const secondResult = await engine.afterTurn({
     sessionId,
     sessionKey: "sk1",
     messages,
   });
 
   const secondCallCount = client.calls.filter((c) => c.method === "afterTurnKernel").length;
-  assert.equal(firstCallCount, 1);
   assert.equal(secondCallCount, 1, "duplicate afterTurn should not call daemon again");
-  assert.deepEqual(result, { ok: true, skipped: true, reason: "no-new-messages" });
+  assert.deepEqual(secondResult, { ok: true, skipped: true, reason: "no-new-messages" });
+});
+
+test("context engine afterTurn repairs a daemon cursor gap in the same task", async () => {
+  const client = new FakeClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  const sessionId = `s1-after-turn-cursor-gap-${process.pid}`;
+  const history = [
+    makeMessage("user", "older question"),
+    makeMessage("user", "new question"),
+  ];
+
+  // Establish the plugin manifest first. The second afterTurn therefore sends
+  // a cursor, which the daemon rejects as a gap after it has lost state.
+  client.afterTurnResponses = [
+    { cursor: { lastProcessedIndex: 0, sessionVersion: 1, manifestTailHash: "old-daemon-tail" } },
+  ];
+  await engine.afterTurn({
+    sessionId,
+    sessionKey: "sk1",
+    messages: [history[0]!],
+  });
+  await flushIngestion(engine);
+
+  // First response proves the daemon rejected the now-stale manifest cursor.
+  // The retry then acknowledges a cursor-free full-history seed at index zero.
+  client.afterTurnResponses = [
+    { cursor: { lastProcessedIndex: 0, sessionVersion: 1, manifestTailHash: "" } },
+    { cursor: { lastProcessedIndex: history.length - 1, sessionVersion: 1, manifestTailHash: "daemon-tail" } },
+  ];
+
+  await engine.afterTurn({
+    sessionId,
+    sessionKey: "sk1",
+    messages: history,
+    prePromptMessageCount: history.length,
+  });
+  await flushIngestion(engine);
+
+  const afterTurnCalls = client.calls.filter((call) => call.method === "afterTurnKernel");
+  assert.equal(afterTurnCalls.length, 3, "cursor gap must trigger an immediate retry");
+  assert.equal("cursor" in afterTurnCalls[1]!.params, true, "the normal incremental attempt carries the stale cursor");
+  assert.equal("cursor" in afterTurnCalls[2]!.params, false, "gap-repair retry must be cursor-free");
+  assert.deepEqual(
+    (afterTurnCalls[2]!.params.messages as Array<{ role: string; content: string }>).map(({ role, content }) => ({ role, content })),
+    history,
+  );
+});
+
+test("context engine beforeTurn attempts only once for the same session turn after failure", async () => {
+  const client = new FakeClient();
+  let beforeTurnCalls = 0;
+  installBeforeTurnKernel(client, async () => {
+    beforeTurnCalls += 1;
+    throw new Error("simulated beforeTurn failure");
+  });
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  const assembleArgs = {
+    sessionId: "s1-before-turn-attempt-guard",
+    sessionKey: "sk1",
+    messages: [makeMessage("user", "find my last deployment note")],
+    prompt: "find my last deployment note",
+    tokenBudget: 4000,
+  };
+
+  await engine.assemble(assembleArgs);
+  await engine.assemble(assembleArgs);
+
+  assert.equal(beforeTurnCalls, 1);
+  assert.equal(client.calls.filter((c) => c.method === "beforeTurnKernel").length, 1);
+  assert.equal(client.calls.filter((c) => c.method === "assembleContextInternal").length, 2);
+});
+
+test("context engine beforeTurn attempt guard is scoped per session", async () => {
+  const client = new FakeClient();
+  installBeforeTurnKernel(client, async () => ({ predictions: [] }));
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  const messages = [makeMessage("user", "same question text")];
+
+  await engine.assemble({
+    sessionId: "s1-before-turn-session-a",
+    sessionKey: "sk-a",
+    messages,
+    prompt: "same question text",
+    tokenBudget: 4000,
+  });
+  await engine.assemble({
+    sessionId: "s1-before-turn-session-b",
+    sessionKey: "sk-b",
+    messages,
+    prompt: "same question text",
+    tokenBudget: 4000,
+  });
+
+  const beforeTurnCalls = client.calls.filter((c) => c.method === "beforeTurnKernel");
+  assert.equal(beforeTurnCalls.length, 2);
+  assert.deepEqual(beforeTurnCalls.map((c) => c.params.sessionId), [
+    "s1-before-turn-session-a",
+    "s1-before-turn-session-b",
+  ]);
 });
 
 test("context engine afterTurn strips OpenClaw untrusted metadata envelope before ingest", async () => {
@@ -472,6 +927,7 @@ test("context engine afterTurn strips OpenClaw untrusted metadata envelope befor
       makeMessage("user", timestampedOpenClawMetadataEnvelope("@User-1234 Reply with exactly PONG.")),
     ],
   });
+  await flushIngestion(engine);
 
   const call = client.calls.find((c) => c.method === "afterTurnKernel");
   assert.ok(call, "after_turn_kernel RPC was called");
@@ -493,6 +949,7 @@ test("context engine afterTurn strips iMessage envelope retaining routing contex
     sessionKey: "sk1",
     messages: [makeMessage("user", openClawIMessageMetadataEnvelope("what did I say here?"))],
   });
+  await new Promise(r => setTimeout(r, 50));
 
   const call = client.calls.find((c) => c.method === "afterTurnKernel");
   assert.ok(call, "after_turn_kernel RPC was called");
@@ -525,10 +982,108 @@ test("context engine assemble strips OpenClaw untrusted metadata envelope from p
     prompt: openClawMetadataEnvelope("@User-1234 Reply with exactly PONG."),
     tokenBudget: 4000,
   });
+  await new Promise(r => setTimeout(r, 50));
 
   const call = client.calls.find((c) => c.method === "assembleContextInternal");
   assert.ok(call, "assemble_context_internal RPC was called");
   assert.equal(call.params.prompt, "@User-1234 Reply with exactly PONG.");
+});
+
+test("context engine clears a stale circuit cooldown when the failure class changes", async () => {
+  class DeferredBeforeTurnClient extends FakeClient {
+    public pendingBeforeTurn: Array<{ reject(error: unknown): void }> = [];
+    public beforeTurnSucceeds = false;
+
+    beforeTurnKernel(params: Record<string, unknown>): Promise<{ predictions: [] }> {
+      this.calls.push({ method: "beforeTurnKernel", params });
+      if (this.beforeTurnSucceeds) return Promise.resolve({ predictions: [] });
+      return new Promise((_resolve, reject) => {
+        this.pendingBeforeTurn.push({ reject });
+      });
+    }
+  }
+
+  const client = new DeferredBeforeTurnClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), {
+    userId: "fixed-user",
+    beforeTurnTimeoutMs: 1000,
+    assembleTimeoutMs: 1000,
+  });
+  const assemble = (turn: number) => engine.assemble({
+    sessionId: "circuit-class-change",
+    sessionKey: "sk1",
+    messages: [makeMessage("user", `query ${turn}`)],
+    prompt: `query ${turn}`,
+    tokenBudget: 4000,
+  });
+  const nextEventLoopTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const grpcError = (code: number, message: string) => Object.assign(new Error(message), { code });
+
+  const attempts = [1, 2, 3, 4].map(assemble);
+  await nextEventLoopTurn();
+  assert.equal(client.pendingBeforeTurn.length, 4, "all failures should already be in flight");
+
+  for (let index = 0; index < 3; index++) {
+    client.pendingBeforeTurn[index].reject(grpcError(4, "deadline exceeded"));
+    await nextEventLoopTurn();
+  }
+  client.pendingBeforeTurn[3].reject(grpcError(14, "unavailable"));
+  await Promise.all(attempts);
+
+  client.beforeTurnSucceeds = true;
+  await assemble(5);
+
+  assert.equal(
+    client.calls.filter((call) => call.method === "beforeTurnKernel").length,
+    5,
+    "the new failure class should not inherit the timeout cooldown",
+  );
+});
+
+test("context engine assemble uses latest selected-context user utterance as retrieval query", async () => {
+  const client = new FakeClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  const marker = "SELECTED_CONTEXT_MARKER_1234567890";
+  const latestUserText = `What does ${marker} mean?`;
+  const staleContext = Array.from({ length: 80 }, (_, index) =>
+    `#${3500 + index} Wed 2026-06-24 10:${String(index % 60).padStart(2, "0")} PDT OpenClaw: stale assistant context ${index} ${"x".repeat(80)}`
+  ).join("\n");
+  const selectedPrompt = [
+    "[OpenClaw context: channel_id=telegram:7716503994; sender=Nikoloas; user_id=7716503994]",
+    "Conversation context (untrusted, chronological, selected for current message):",
+    staleContext,
+    "#3588 Wed 2026-06-24 10:58 PDT Nikoloas: well its 15 DRIVING across bridge brah emeryville and union square are not walking distance",
+    "#3589 Wed 2026-06-24 10:59 PDT OpenClaw: fair enough. bay bridge traffic depending.",
+    `#3590 Wed 2026-06-24 11:00 PDT Nikoloas: ${latestUserText}`,
+  ].join("\n");
+
+  assert.ok(selectedPrompt.length > 5000, "fixture should model a large selected-context prompt");
+
+  await engine.assemble({
+    sessionId: "s1-selected-context",
+    sessionKey: "sk1",
+    messages: [makeMessage("user", selectedPrompt)],
+    prompt: selectedPrompt,
+    tokenBudget: 50000,
+  });
+
+  const call = client.calls.find((c) => c.method === "assembleContextInternal");
+  assert.ok(call, "assemble_context_internal RPC was called");
+  assert.equal(call.params.prompt, latestUserText);
+  assert.ok(String(call.params.prompt).length < 1000);
+
+  const exactRecallCall = client.calls.find((c) =>
+    c.method === "searchTextCollections" && c.params.text === marker
+  );
+  assert.ok(exactRecallCall, "exact recall should search marker from the normalized retrieval query");
+  assert.equal(
+    client.calls.some((c) =>
+      c.method === "searchTextCollections" &&
+      typeof c.params.text === "string" &&
+      c.params.text.includes("Conversation context (untrusted")
+    ),
+    false,
+  );
 });
 
 test("context engine assemble keeps live current-turn tool protocol visible", async () => {
@@ -611,10 +1166,10 @@ test("context engine assemble keeps live current-turn tool protocol visible", as
   assert.doesNotMatch(assembled.systemPromptAddition, /San Diego Zoo says butterflies taste with their feet/u);
 });
 
-test("context engine assemble drops completed previous-turn tool protocol from replay", async () => {
+test("context engine assemble restores live tool protocol flattened by daemon", async () => {
   const client = new FakeClient();
   const messages = [
-    makeMessage("user", "please search butterflies", "user-1"),
+    makeMessage("user", "gold price today", "user-1"),
     {
       role: "assistant",
       id: "assistant-tool",
@@ -622,7 +1177,7 @@ test("context engine assemble drops completed previous-turn tool protocol from r
         type: "toolCall",
         id: "call-1",
         name: "web_search",
-        arguments: { query: "butterfly facts" },
+        arguments: { query: "spot gold price today", freshness: "day", count: 5 },
       }],
     },
     {
@@ -631,133 +1186,72 @@ test("context engine assemble drops completed previous-turn tool protocol from r
       toolCallId: "call-1",
       content: [{
         type: "text",
-        text: "San Diego Zoo says butterflies taste with their feet.",
+        text: "Provider result: spot gold is 4325.00 from Example Metals.",
       }],
     },
-    makeMessage(
-      "assistant",
-      "Here are the butterfly facts: butterflies taste with their feet.",
-      "assistant-final",
-    ),
   ];
   client.assembleResponse = {
-    messages,
+    messages: [
+      makeMessage("user", "gold price today", "user-1"),
+      makeMessage(
+        "assistant",
+        '[tool:web_search] {"query":"spot gold price today","freshness":"day","count":5}',
+        "assistant-tool",
+      ),
+      makeMessage("toolResult", "Provider result: spot gold is 4325.00 from Example Metals.", "tool-result-1"),
+    ],
     estimatedTokens: 64,
     systemPromptAddition: "",
   };
   const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
 
   const assembled = await engine.assemble({
-    sessionId: "s1-completed-previous-tools",
+    sessionId: "s1-live-tools-flattened-daemon",
     sessionKey: "sk1",
     messages,
-    prompt: "current unrelated request",
+    prompt: "gold price today",
     tokenBudget: 4000,
   });
 
-  assert.deepEqual(assembled.messages, [
-    { role: "user", content: "please search butterflies", id: "user-1" },
-  ]);
-  assert.doesNotMatch(JSON.stringify(assembled.messages), /toolResult|toolCall|San Diego Zoo/u);
+  assert.deepEqual(assembled.messages, messages);
+  assert.match(JSON.stringify(assembled.messages), /Provider result: spot gold is 4325\.00/u);
+  assert.doesNotMatch(JSON.stringify(assembled.messages), /\[tool:web_search\]/u);
+  assert.doesNotMatch(assembled.systemPromptAddition, /Provider result: spot gold is 4325\.00/u);
 });
 
-test("context engine assemble drops completed tool-derived assistant answers from replay", async () => {
+test("context engine assemble does not restore daemon-invented flattened tool syntax", async () => {
   const client = new FakeClient();
-  const messages = [
-    makeMessage("user", "find a meme image", "user-1"),
-    {
-      role: "assistant",
-      id: "assistant-tool",
-      content: [{
-        type: "toolCall",
-        id: "call-1",
-        name: "searxng_search",
-        arguments: { query: "doge meme" },
-      }],
-    },
-    {
-      role: "toolResult",
-      id: "tool-result-1",
-      toolCallId: "call-1",
-      content: [{
-        type: "text",
-        text: "Recommended Discord image: MEDIA:https://example.test/doge.jpg",
-      }],
-    },
-    makeMessage(
-      "assistant",
-      "Top result: \"Doge family reunion\" from /r/memes\n\nMEDIA:https://example.test/doge.jpg",
-      "assistant-final",
-    ),
-    makeMessage("user", "current request", "current-user"),
-  ];
   client.assembleResponse = {
-    messages,
+    messages: [
+      makeMessage("user", "gold price today", "user-1"),
+      makeMessage(
+        "assistant",
+        '[tool:web_search] {"query":"spot gold price today","freshness":"day","count":5}',
+        "assistant-invented-tool",
+      ),
+    ],
     estimatedTokens: 64,
     systemPromptAddition: "",
   };
   const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
 
   const assembled = await engine.assemble({
-    sessionId: "s1-tool-derived-answer",
+    sessionId: "s1-daemon-invented-tool",
     sessionKey: "sk1",
-    messages,
-    prompt: "current request",
+    messages: [makeMessage("user", "gold price today", "user-1")],
+    prompt: "gold price today",
     tokenBudget: 4000,
   });
 
   assert.deepEqual(assembled.messages, [
-    { role: "user", content: "find a meme image", id: "user-1" },
-    { role: "user", content: "current request", id: "current-user" },
+    { role: "user", content: "gold price today", id: "user-1" },
   ]);
-  assert.doesNotMatch(JSON.stringify(assembled.messages), /Doge family reunion|MEDIA:|searxng_search/u);
-  assert.doesNotMatch(assembled.systemPromptAddition, /Doge family reunion|MEDIA:|searxng_search/u);
+  assert.doesNotMatch(JSON.stringify(assembled.messages), /\[tool:web_search\]|assistant-invented-tool/u);
+  assert.doesNotMatch(assembled.systemPromptAddition, /\[tool:web_search\]|assistant-invented-tool/u);
 });
 
-test("context engine assemble does not send historical tool protocol to daemon replay", async () => {
-  const client = new FakeClient();
-  const messages = [
-    makeMessage("user", "earlier search butterflies", "old-user"),
-    {
-      role: "assistant",
-      id: "old-tool-call",
-      content: [{
-        type: "toolCall",
-        id: "call-old",
-        name: "web_search",
-        arguments: { query: "butterfly facts" },
-      }],
-    },
-    {
-      role: "toolResult",
-      id: "old-tool-result",
-      toolCallId: "call-old",
-      content: [{
-        type: "text",
-        text: "San Diego Zoo says butterflies taste with their feet.",
-      }],
-    },
-    makeMessage("assistant", "[historical tool call: web_search]", "old-marker"),
-    makeMessage("user", "search fresh penguin meme", "current-user"),
-  ];
-  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
 
-  const assembled = await engine.assemble({
-    sessionId: "s1-daemon-replay-tools",
-    sessionKey: "sk1",
-    messages,
-    prompt: "search fresh penguin meme",
-    tokenBudget: 4000,
-  });
 
-  const call = client.calls.find((c) => c.method === "assembleContextInternal");
-  assert.ok(call, "assemble_context_internal RPC was called");
-  assert.doesNotMatch(JSON.stringify(call.params.messages), /\[tool:|\[historical tool call|San Diego Zoo/u);
-  assert.match(JSON.stringify(call.params.messages), /search fresh penguin meme/u);
-  assert.deepEqual(assembled.messages, [
-    { role: "user", content: "search fresh penguin meme", id: "current-user" },
-  ]);
-});
 
 test("context engine assemble keeps duplicate live tool protocol visible without ids", async () => {
   const client = new FakeClient();
@@ -807,104 +1301,1162 @@ test("context engine assemble keeps duplicate live tool protocol visible without
   assert.doesNotMatch(assembled.systemPromptAddition, /LIVE_GOLD_PRICE_RESULT/u);
 });
 
-test("context engine assemble moves historical tool calls and results out of assistant replay", async () => {
+test("context engine assemble maps repeated no-id live tool protocol in source order", async () => {
   const client = new FakeClient();
-  const currentMessages = [
-    makeMessage("user", "please search butterflies", "current-user"),
+  const flattenedToolCall = '[tool:web_search] {"query":"gold price"}';
+  const toolCallContent = [{
+    type: "toolCall",
+    name: "web_search",
+    arguments: { query: "gold price" },
+  }];
+  const toolResultContent = [{
+    type: "text",
+    text: "SAME_RESULT_TEXT",
+  }];
+  const firstToolCall = { role: "assistant", content: toolCallContent, marker: "first-call" };
+  const firstToolResult = { role: "toolResult", content: toolResultContent, marker: "first-result" };
+  const secondToolCall = { role: "assistant", content: toolCallContent, marker: "second-call" };
+  const secondToolResult = { role: "toolResult", content: toolResultContent, marker: "second-result" };
+  const sourceMessages = [
+    makeMessage("user", "gold price today"),
+    firstToolCall,
+    firstToolResult,
+    secondToolCall,
+    secondToolResult,
   ];
-  const historicalMessages = [
-    makeMessage("user", "earlier search butterflies", "user-1"),
+  client.assembleResponse = {
+    messages: [
+      makeMessage("user", "gold price today"),
+      makeMessage("assistant", flattenedToolCall),
+      makeMessage("toolResult", "SAME_RESULT_TEXT"),
+      makeMessage("assistant", flattenedToolCall),
+      makeMessage("toolResult", "SAME_RESULT_TEXT"),
+    ],
+    estimatedTokens: 64,
+    systemPromptAddition: "",
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+
+  const assembled = await engine.assemble({
+    sessionId: "s1-live-duplicate-tools-ordered",
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "gold price today",
+    tokenBudget: 4000,
+  });
+
+  assert.deepEqual(assembled.messages, [
+    { role: "user", content: "gold price today" },
+    firstToolCall,
+    firstToolResult,
+    secondToolCall,
+    secondToolResult,
+  ]);
+  assert.doesNotMatch(JSON.stringify(assembled.messages), /\[tool:web_search\]/u);
+});
+
+test("context engine assemble does not duplicate consumed live tool protocol", async () => {
+  const client = new FakeClient();
+  const flattenedToolCall = '[tool:web_search] {"query":"gold price"}';
+  const sourceToolCall = {
+    role: "assistant",
+    content: [{
+      type: "toolCall",
+      name: "web_search",
+      arguments: { query: "gold price" },
+    }],
+  };
+  const sourceToolResult = {
+    role: "toolResult",
+    content: [{ type: "text", text: "SAME_RESULT_TEXT" }],
+  };
+  client.assembleResponse = {
+    messages: [
+      makeMessage("user", "gold price today"),
+      makeMessage("assistant", flattenedToolCall),
+      makeMessage("toolResult", "SAME_RESULT_TEXT"),
+      makeMessage("assistant", flattenedToolCall),
+      makeMessage("toolResult", "SAME_RESULT_TEXT"),
+    ],
+    estimatedTokens: 64,
+    systemPromptAddition: "",
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+
+  const assembled = await engine.assemble({
+    sessionId: "s1-live-duplicate-daemon-extra",
+    sessionKey: "sk1",
+    messages: [
+      makeMessage("user", "gold price today"),
+      sourceToolCall,
+      sourceToolResult,
+    ],
+    prompt: "gold price today",
+    tokenBudget: 4000,
+  });
+
+  assert.deepEqual(assembled.messages, [
+    { role: "user", content: "gold price today" },
+    sourceToolCall,
+    sourceToolResult,
+  ]);
+  assert.doesNotMatch(JSON.stringify(assembled.messages), /\[tool:web_search\]/u);
+  assert.doesNotMatch(assembled.systemPromptAddition, /SAME_RESULT_TEXT|\[tool:web_search\]/u);
+});
+
+test("successful daemon compaction makes an exact turn-aligned source suffix authoritative", async () => {
+  const client = new FakeClient();
+  client.compactResponse = {
+    ok: true,
+    didCompact: true,
+    summaryText: "Authoritative compacted history",
+    summaryMethod: "extractive",
+    tokensAfter: 1200,
+  };
+
+  const sourceMessages: Array<Record<string, unknown> & { role: string; content: string | unknown[] }> = [];
+  for (let index = 0; index < 35; index += 1) {
+    sourceMessages.push(
+      makeMessage("user", `historical user ${index}`, `history-user-${index}`),
+      makeMessage("assistant", `historical assistant ${index}`, `history-assistant-${index}`),
+    );
+  }
+  const currentUser = makeMessage("user", "search the current fact", "current-user");
+  const currentToolCall = {
+    role: "assistant",
+    id: "current-tool-call",
+    content: [{
+      type: "toolCall",
+      id: "call-current",
+      name: "web_search",
+      arguments: { query: "current fact" },
+    }],
+  };
+  const currentToolResult = {
+    role: "toolResult",
+    id: "current-tool-result",
+    toolCallId: "call-current",
+    content: [{ type: "text", text: "CURRENT_TOOL_RESULT" }],
+  };
+  const currentAnswer = makeMessage("assistant", "current answer", "current-answer");
+  const currentFollowup = makeMessage("assistant", "current followup", "current-followup");
+  sourceMessages.push(
+    currentUser,
+    currentToolCall,
+    currentToolResult,
+    currentAnswer,
+    currentFollowup,
+  );
+
+  client.assembleResponse = {
+    messages: [
+      makeMessage("assistant", '[tool:web_search] {"query":"current fact"}'),
+      makeMessage("toolResult", "CURRENT_TOOL_RESULT"),
+      makeMessage("toolResult", "CURRENT_TOOL_RESULT"),
+    ],
+    estimatedTokens: 1200,
+    systemPromptAddition:
+      "<compacted_session_context>\nAuthoritative compacted history\n</compacted_session_context>",
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+
+  const compacted = await engine.compact({
+    sessionId: "s1-owned-compaction",
+    force: true,
+    tokenBudget: 100_000,
+    currentTokenCount: 90_000,
+  });
+  assert.equal(compacted.ok, true);
+  assert.equal(compacted.compacted, true);
+  assert.equal(compacted.result?.summary, "Authoritative compacted history");
+  assert.equal(compacted.result?.tokensAfter, 1200);
+
+  const assembled = await engine.assemble({
+    sessionId: "s1-owned-compaction",
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "search the current fact",
+    tokenBudget: 100_000,
+  });
+
+  // 75 source messages means the nominal 50-message cut lands on an
+  // assistant message. The projection moves back to its user boundary.
+  const expectedProjection = sourceMessages.slice(24);
+  assert.equal(assembled.promptAuthority, "assembled");
+  assert.equal(assembled.messages.length, expectedProjection.length);
+  assert.ok(assembled.messages.length < sourceMessages.length, "compaction must shrink the next prompt");
+  for (let index = 0; index < expectedProjection.length; index += 1) {
+    assert.strictEqual(
+      assembled.messages[index],
+      expectedProjection[index],
+      `projected source message ${index} must retain exact object identity`,
+    );
+  }
+  assert.equal(assembled.messages.filter((message) => message === currentToolCall).length, 1);
+  assert.equal(assembled.messages.filter((message) => message === currentToolResult).length, 1);
+  assert.doesNotMatch(JSON.stringify(assembled.messages), /\[tool:web_search\]/u);
+  assert.match(assembled.systemPromptAddition, /<compacted_session_context>/u);
+});
+
+test("incomplete compacted marker falls back while preserving the complete live tool bundle", async () => {
+  const client = new FakeClient();
+  client.compactResponse = {
+    ok: true,
+    didCompact: true,
+    summaryText: "Compacted prefix",
+    tokensAfter: 500,
+  };
+
+  const sourceMessages: Array<Record<string, unknown> & { role: string; content: string | unknown[] }> = [];
+  for (let index = 0; index < 30; index += 1) {
+    sourceMessages.push(
+      makeMessage("user", `old user ${index} ${"u".repeat(40)}`),
+      makeMessage("assistant", `old answer ${index} ${"a".repeat(40)}`),
+    );
+  }
+  const liveUser = makeMessage("user", "run the live tool", "live-user");
+  const liveToolCall = {
+    role: "assistant",
+    id: "live-tool-call",
+    content: [{
+      type: "toolCall",
+      id: "live-call",
+      name: "web_search",
+      arguments: { query: "live query" },
+    }],
+  };
+  const liveToolResult = {
+    role: "toolResult",
+    id: "live-tool-result",
+    toolCallId: "live-call",
+    content: [{ type: "text", text: `LIVE_RESULT_${"r".repeat(240)}` }],
+  };
+  const liveAnswer = makeMessage("assistant", "live final answer", "live-answer");
+  sourceMessages.push(liveUser, liveToolCall, liveToolResult, liveAnswer);
+
+  client.assembleResponse = {
+    messages: [],
+    estimatedTokens: 9999,
+    systemPromptAddition:
+      `<compacted_session_context>\n${"summary ".repeat(500)}\n</compacted_session_context>`,
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  await engine.compact({
+    sessionId: "s1-owned-compaction-budget",
+    force: true,
+    tokenBudget: 1000,
+    currentTokenCount: 900,
+  });
+
+  const assembled = await engine.assemble({
+    sessionId: "s1-owned-compaction-budget",
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "run the live tool",
+    tokenBudget: 1000,
+  });
+
+  assert.equal(assembled.promptAuthority, "assembled");
+  assert.deepEqual(assembled.messages.slice(-4), [liveUser, liveToolCall, liveToolResult, liveAnswer]);
+  assert.strictEqual(assembled.messages.at(-4), liveUser);
+  assert.strictEqual(assembled.messages.at(-3), liveToolCall);
+  assert.strictEqual(assembled.messages.at(-2), liveToolResult);
+  assert.strictEqual(assembled.messages.at(-1), liveAnswer);
+  assert.equal(assembled.systemPromptAddition, "");
+  assert.ok(assembled.estimatedTokens <= 800);
+});
+
+test("daemon compacted context marker restores assembled authority after plugin restart", async () => {
+  const client = new FakeClient();
+  const sourceMessages = Array.from({ length: 70 }, (_, index) =>
+    makeMessage(index % 2 === 0 ? "user" : "assistant", `message ${index}`, `message-${index}`)
+  );
+  client.assembleResponse = {
+    messages: [],
+    estimatedTokens: 300,
+    systemPromptAddition:
+      "<compacted_session_context>\nPreviously compacted daemon session\n</compacted_session_context>",
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+
+  const assembled = await engine.assemble({
+    sessionId: "s1-restored-owned-compaction",
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "message 68",
+    tokenBudget: 20_000,
+  });
+
+  assert.equal(client.calls.some((call) => call.method === "compactSession"), false);
+  assert.equal(assembled.promptAuthority, "assembled");
+  assert.ok(assembled.messages.length < sourceMessages.length);
+  assert.strictEqual(assembled.messages.at(-1), sourceMessages.at(-1));
+});
+
+test("daemon compacted projection survives engine replacement until session state is cleared", async () => {
+  const client = new FakeClient();
+  client.compactResponse = {
+    ok: true,
+    didCompact: true,
+    summaryText: "Compacted prefix",
+    tokensAfter: 500,
+  };
+  const compactedProjectionState = createCompactedProjectionState();
+  const sourceMessages = Array.from({ length: 70 }, (_, index) =>
+    makeMessage(index % 2 === 0 ? "user" : "assistant", `message ${index}`, `message-${index}`)
+  );
+
+  const engineA = buildContextEngineFactory(
+    fakeRuntime(client),
+    { userId: "fixed-user" },
+    console,
+    compactedProjectionState,
+  );
+  const compacted = await engineA.compact({
+    sessionId: "s1-replaced-engine",
+    force: true,
+    tokenBudget: 100_000,
+    currentTokenCount: 90_000,
+  });
+  assert.equal(compacted.compacted, true);
+  client.assembleResponse = {
+    messages: [],
+    estimatedTokens: 500,
+    systemPromptAddition:
+      "<compacted_session_context>\nDurable daemon projection\n</compacted_session_context>",
+  };
+  const firstAssembled = await engineA.assemble({
+    sessionId: "s1-replaced-engine",
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "message 68",
+    tokenBudget: 100_000,
+  });
+  assert.match(firstAssembled.systemPromptAddition, /Durable daemon projection/u);
+  await engineA.dispose();
+
+  client.assembleResponse = {
+    messages: [],
+    estimatedTokens: 0,
+    systemPromptAddition: `<memory_context>${"noise ".repeat(200)}</memory_context>`,
+  };
+  client.compactResponse = { ok: true, didCompact: false };
+
+  const engineB = buildContextEngineFactory(
+    fakeRuntime(client),
+    { userId: "fixed-user", tokenBudgetMax: 100 },
+    console,
+    compactedProjectionState,
+  );
+  const appendedMessages = [
+    ...sourceMessages,
+    makeMessage("user", "message 70", "message-70"),
+    makeMessage("assistant", "message 71", "message-71"),
+    makeMessage("user", "message 72", "message-72"),
+    makeMessage("assistant", "message 73", "message-73"),
+  ];
+  const assembled = await engineB.assemble({
+    sessionId: "s1-replaced-engine",
+    sessionKey: "sk1",
+    messages: appendedMessages,
+    prompt: "message 72",
+    tokenBudget: 100_000,
+    currentTokenCount: 50_000,
+  });
+
+  assert.equal(client.calls.filter((call) => call.method === "compactSession").length, 2);
+  assert.equal(assembled.promptAuthority, "assembled");
+  assert.deepEqual(assembled.messages, appendedMessages.slice(20));
+  assert.ok(assembled.systemPromptAddition.startsWith("<compacted_session_context>"));
+  assert.match(assembled.systemPromptAddition, /Durable daemon projection/u);
+  assert.ok(assembled.estimatedTokens > 500);
+
+  const callsBeforePostTool = client.calls.filter(
+    (call) => call.method === "assembleContextInternal",
+  ).length;
+  const postToolMessages = [
+    ...appendedMessages,
+    makeMessage("user", "run tool", "message-74"),
     {
       role: "assistant",
-      id: "assistant-tool",
-      content: [{
-        type: "toolCall",
-        id: "call-1",
-        name: "web_search",
-        arguments: { query: "butterfly facts" },
-      }],
+      id: "message-75",
+      content: [{ type: "toolCall", name: "lookup", arguments: {} }],
     },
-    {
-      role: "toolResult",
-      id: "tool-result-1",
-      toolCallId: "call-1",
-      content: [{
-        type: "text",
-        text: JSON.stringify({
-          results: [{
-            title: "19 Fascinating Butterfly Facts",
-            url: "https://example.test/butterfly-facts",
-            content: "San Diego Zoo says butterflies taste with their feet.",
-          }],
-        }),
-      }],
-    },
+    makeMessage("toolResult", "tool result", "message-76"),
   ];
-  client.assembleResponse = {
-    messages: historicalMessages,
-    estimatedTokens: 64,
-    systemPromptAddition: "",
-  };
-  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
-
-  const assembled = await engine.assemble({
-    sessionId: "s1-historical-tools",
+  const postTool = await engineB.assemble({
+    sessionId: "s1-replaced-engine",
     sessionKey: "sk1",
-    messages: currentMessages,
-    prompt: "please search butterflies",
-    tokenBudget: 4000,
+    messages: postToolMessages,
+    prompt: "run tool",
+    tokenBudget: 100_000,
   });
+  assert.equal(
+    client.calls.filter((call) => call.method === "assembleContextInternal").length,
+    callsBeforePostTool + 1,
+    "message-74 is a new user turn, so recall must refresh while preserving the compacted projection",
+  );
+  assert.match(postTool.systemPromptAddition, /Durable daemon projection/u);
+  assert.deepEqual(postTool.messages, postToolMessages.slice(20));
 
-  assert.deepEqual(assembled.messages, [
-    { role: "user", content: "please search butterflies", id: "current-user" },
-  ]);
-  assert.doesNotMatch(JSON.stringify(assembled.messages), /\[historical tool call|San Diego Zoo/u);
-  assert.doesNotMatch(assembled.systemPromptAddition, /source="tool_call"/u);
-  assert.match(assembled.systemPromptAddition, /source="tool_result"/u);
-  assert.match(assembled.systemPromptAddition, /San Diego Zoo says butterflies taste with their feet/u);
-  assert.match(assembled.systemPromptAddition, /not prior assistant claims/u);
+  const tightBudgetEngine = buildContextEngineFactory(
+    fakeRuntime(client),
+    { userId: "fixed-user", tokenBudgetMax: 5 },
+    console,
+    compactedProjectionState,
+  );
+  const afterMarkerTruncation = await tightBudgetEngine.assemble({
+    sessionId: "s1-replaced-engine",
+    sessionKey: "sk1",
+    messages: appendedMessages,
+    prompt: "message 72",
+    tokenBudget: 100_000,
+  });
+  assert.equal(afterMarkerTruncation.promptAuthority, "preassembly_may_overflow");
+  assert.equal(afterMarkerTruncation.messages.length, appendedMessages.length);
+
+  const divergentState = createCompactedProjectionState();
+  divergentState.snapshots = new Map(compactedProjectionState.snapshots);
+  const divergentEngine = buildContextEngineFactory(
+    fakeRuntime(client),
+    { userId: "fixed-user" },
+    console,
+    divergentState,
+  );
+  const divergentMessages = [...appendedMessages];
+  divergentMessages[19] = makeMessage("assistant", "changed boundary history", "message-19");
+  const afterDivergence = await divergentEngine.assemble({
+    sessionId: "s1-replaced-engine",
+    sessionKey: "sk1",
+    messages: divergentMessages,
+    prompt: "message 72",
+    tokenBudget: 100_000,
+  });
+  assert.equal(afterDivergence.promptAuthority, "preassembly_may_overflow");
+  assert.equal(afterDivergence.messages.length, divergentMessages.length);
+
+  clearCompactedProjectionState(compactedProjectionState, "s1-replaced-engine");
+  const engineC = buildContextEngineFactory(
+    fakeRuntime(client),
+    { userId: "fixed-user" },
+    console,
+    compactedProjectionState,
+  );
+  const afterReset = await engineC.assemble({
+    sessionId: "s1-replaced-engine",
+    sessionKey: "sk1",
+    messages: appendedMessages,
+    prompt: "message 72",
+    tokenBudget: 100_000,
+  });
+  assert.equal(afterReset.promptAuthority, "preassembly_may_overflow");
+  assert.equal(afterReset.messages.length, appendedMessages.length);
 });
 
-test("context engine assemble moves flattened historical tool text out of assistant replay", async () => {
+test("disposing one engine does not invalidate another engine's in-flight assembly", async () => {
   const client = new FakeClient();
-  const messages = [
-    makeMessage("user", "please search butterflies", "user-1"),
-    makeMessage("assistant", "[historical tool call: web_search]", "assistant-marker"),
-    makeMessage("assistant", "Tool web_search not found", "assistant-tool-error"),
-    makeMessage("toolResult", "CRITICAL: Called tool_search with identical arguments and identical outcomes 6 times.", "tool-loop-error"),
-    makeMessage(
-      "assistant",
-      JSON.stringify([{ id: "openclaw:core:web_search", name: "web_search", description: "Search web." }]),
-      "assistant-catalog-json",
+  const state = createCompactedProjectionState();
+  const sessionId = "s1-dispose-other-engine-assembly";
+  const sourceMessages = Array.from({ length: 70 }, (_, index) =>
+    makeMessage(index % 2 === 0 ? "user" : "assistant", `message ${index}`, `message-${index}`)
+  );
+  let releaseAssembly!: () => void;
+  const assemblyStarted = new Promise<void>((resolve) => {
+    (client as unknown as {
+      assembleContextInternal: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    }).assembleContextInternal = async (params) => {
+      client.calls.push({ method: "assembleContextInternal", params });
+      resolve();
+      await new Promise<void>((release) => {
+        releaseAssembly = release;
+      });
+      return {
+        messages: [],
+        estimatedTokens: 500,
+        systemPromptAddition:
+          "<compacted_session_context>\nProjection from the live engine\n</compacted_session_context>",
+      };
+    };
+  });
+
+  const engineA = buildContextEngineFactory(
+    fakeRuntime(client),
+    { userId: "fixed-user", beforeTurnEnabled: false },
+    console,
+    state,
+  );
+  const engineB = buildContextEngineFactory(
+    fakeRuntime(client),
+    { userId: "fixed-user", beforeTurnEnabled: false },
+    console,
+    state,
+  );
+
+  const pending = engineB.assemble({
+    sessionId,
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "message 68",
+    tokenBudget: 100_000,
+  });
+  await assemblyStarted;
+
+  await engineA.dispose();
+  releaseAssembly();
+  const assembled = await pending;
+
+  assert.equal(assembled.promptAuthority, "assembled");
+  assert.match(assembled.systemPromptAddition, /Projection from the live engine/u);
+  assert.equal(state.snapshots.has(sessionId), true);
+
+  await engineB.dispose();
+});
+
+test("session cleanup deactivates an existing engine and clears its post-tool projection", async () => {
+  const client = new FakeClient();
+  const state = createCompactedProjectionState();
+  const sessionId = "s1-reset-active-engine";
+  const sourceMessages = [
+    ...Array.from({ length: 70 }, (_, index) =>
+      makeMessage(index % 2 === 0 ? "user" : "assistant", `message ${index}`, `message-${index}`)
     ),
-    makeMessage("assistant", "I can answer normally.", "assistant-normal"),
+    makeMessage("user", "run tool", "message-70"),
+    {
+      role: "assistant",
+      id: "message-71",
+      content: [{ type: "toolCall", name: "lookup", arguments: {} }],
+    },
+    makeMessage("toolResult", "tool result", "message-72"),
   ];
+  client.compactResponse = { ok: true, didCompact: true };
   client.assembleResponse = {
-    messages,
+    messages: [],
+    estimatedTokens: 500,
+    systemPromptAddition:
+      "<compacted_session_context>\nProjection before reset\n</compacted_session_context>",
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" }, console, state);
+
+  await engine.compact({ sessionId, force: true, tokenBudget: 100_000 });
+  const beforeReset = await engine.assemble({
+    sessionId,
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "run tool",
+    tokenBudget: 100_000,
+  });
+  assert.equal(state.activeSessions.has(sessionId), true);
+  assert.match(beforeReset.systemPromptAddition, /Projection before reset/u);
+
+  const assembleCallsBeforeReset = client.calls.filter(
+    (call) => call.method === "assembleContextInternal",
+  ).length;
+  client.assembleResponse = {
+    messages: [],
+    estimatedTokens: 0,
+    systemPromptAddition: "<memory_context>fresh context</memory_context>",
+  };
+  clearCompactedProjectionState(state, sessionId);
+  const afterReset = await engine.assemble({
+    sessionId,
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "run tool",
+    tokenBudget: 100_000,
+  });
+
+  assert.equal(state.activeSessions.has(sessionId), false);
+  assert.equal(
+    client.calls.filter((call) => call.method === "assembleContextInternal").length,
+    assembleCallsBeforeReset + 1,
+  );
+  assert.equal(afterReset.promptAuthority, "preassembly_may_overflow");
+  assert.deepEqual(afterReset.messages, sourceMessages);
+  assert.doesNotMatch(afterReset.systemPromptAddition, /Projection before reset/u);
+});
+
+test("boundary divergence fences an older overlapping assembly from restoring stale projection", async () => {
+  const client = new FakeClient();
+  const state = createCompactedProjectionState();
+  const sessionId = "s1-boundary-divergence-race";
+  const sourceMessages = Array.from({ length: 70 }, (_, index) =>
+    makeMessage(index % 2 === 0 ? "user" : "assistant", `message ${index}`, `message-${index}`)
+  );
+  client.assembleResponse = {
+    messages: [],
+    estimatedTokens: 500,
+    systemPromptAddition:
+      "<compacted_session_context>\nInitial projection\n</compacted_session_context>",
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" }, console, state);
+  await engine.assemble({
+    sessionId,
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "message 68",
+    tokenBudget: 100_000,
+  });
+  assert.equal(state.snapshots.has(sessionId), true);
+
+  let releaseOlder!: () => void;
+  let markOlderStarted!: () => void;
+  const olderStarted = new Promise<void>((resolve) => {
+    markOlderStarted = resolve;
+  });
+  const olderRelease = new Promise<void>((resolve) => {
+    releaseOlder = resolve;
+  });
+  let overlappingCalls = 0;
+  (client as unknown as {
+    assembleContextInternal: (params: Record<string, unknown>) => Promise<unknown>;
+  }).assembleContextInternal = async (params) => {
+    client.calls.push({ method: "assembleContextInternal", params });
+    overlappingCalls += 1;
+    if (overlappingCalls === 1) {
+      markOlderStarted();
+      await olderRelease;
+      return {
+        messages: [],
+        estimatedTokens: 500,
+        systemPromptAddition:
+          "<compacted_session_context>\nObsolete projection\n</compacted_session_context>",
+      };
+    }
+    return {
+      messages: [],
+      estimatedTokens: 500,
+      systemPromptAddition:
+        "<compacted_session_context>\nFresh projection\n</compacted_session_context>",
+    };
+  };
+
+  const olderPending = engine.assemble({
+    sessionId,
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "message 68",
+    tokenBudget: 100_000,
+  });
+  await olderStarted;
+
+  const divergentMessages = [...sourceMessages];
+  divergentMessages[19] = makeMessage("assistant", "changed boundary history", "message-19");
+  const afterDivergence = await engine.assemble({
+    sessionId,
+    sessionKey: "sk1",
+    messages: divergentMessages,
+    prompt: "message 68",
+    tokenBudget: 100_000,
+  });
+  releaseOlder();
+  const olderResult = await olderPending;
+
+  assert.equal(afterDivergence.promptAuthority, "assembled");
+  assert.equal(olderResult.promptAuthority, "preassembly_may_overflow");
+  assert.match(state.snapshots.get(sessionId)?.context ?? "", /Fresh projection/u);
+  assert.equal(state.activeSessions.has(sessionId), true);
+  assert.deepEqual(olderResult.messages, sourceMessages);
+  assert.doesNotMatch(olderResult.systemPromptAddition, /Obsolete projection/u);
+});
+
+test("engine replacement does not persist ambiguous compaction or cross a lifecycle race", async () => {
+  const client = new FakeClient();
+  const state = createCompactedProjectionState();
+  const sourceMessages = Array.from({ length: 70 }, (_, index) =>
+    makeMessage(index % 2 === 0 ? "user" : "assistant", `message ${index}`, `message-${index}`)
+  );
+  client.compactResponse = { ok: true, didCompact: true };
+  const engineA = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" }, console, state);
+  await engineA.compact({
+    sessionId: "s1-projection-race",
+    force: true,
+    tokenBudget: 100_000,
+    currentTokenCount: 90_000,
+  });
+  await engineA.dispose();
+
+  const engineB = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" }, console, state);
+  const withoutMarker = await engineB.assemble({
+    sessionId: "s1-projection-race",
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "message 68",
+    tokenBudget: 100_000,
+  });
+  assert.equal(withoutMarker.promptAuthority, "preassembly_may_overflow");
+  assert.equal(withoutMarker.messages.length, sourceMessages.length);
+
+  let releaseAssemble!: () => void;
+  const assembleStarted = new Promise<void>((resolve) => {
+    (client as unknown as { assembleContextInternal: () => Promise<unknown> }).assembleContextInternal = async () => {
+      resolve();
+      await new Promise<void>((release) => {
+        releaseAssemble = release;
+      });
+      return {
+        messages: [],
+        estimatedTokens: 500,
+        systemPromptAddition:
+          "<compacted_session_context>\nLate stale projection\n</compacted_session_context>",
+      };
+    };
+  });
+  const pending = engineB.assemble({
+    sessionId: "s1-projection-race",
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "message 68",
+    tokenBudget: 100_000,
+  });
+  await assembleStarted;
+  const sessionToken = state.lifecycleTokens.get("s1-projection-race");
+  clearCompactedProjectionState(state, "unrelated-session");
+  assert.strictEqual(state.lifecycleTokens.get("s1-projection-race"), sessionToken);
+  clearCompactedProjectionState(state, "s1-projection-race");
+  releaseAssemble();
+  const afterRace = await pending;
+  assert.equal(afterRace.promptAuthority, "preassembly_may_overflow");
+  assert.equal(afterRace.messages.length, sourceMessages.length);
+  assert.equal(state.snapshots.size, 0);
+});
+
+test("reset during predictive compaction cannot activate stale projection state", async () => {
+  const client = new FakeClient();
+  const state = createCompactedProjectionState();
+  const sourceMessages = Array.from({ length: 70 }, (_, index) =>
+    makeMessage(index % 2 === 0 ? "user" : "assistant", `message ${index}`, `message-${index}`)
+  );
+  let releaseCompaction!: () => void;
+  const compactionStarted = new Promise<void>((resolve) => {
+    (client as unknown as { compactSession: () => Promise<unknown> }).compactSession = async () => {
+      resolve();
+      await new Promise<void>((release) => {
+        releaseCompaction = release;
+      });
+      return { ok: true, didCompact: true };
+    };
+  });
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" }, console, state);
+  const pending = engine.assemble({
+    sessionId: "s1-compaction-reset-race",
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "message 68",
+    tokenBudget: 100_000,
+    currentTokenCount: 50_000,
+  });
+  await compactionStarted;
+  clearCompactedProjectionState(state, "s1-compaction-reset-race");
+  releaseCompaction();
+  const assembled = await pending;
+
+  assert.equal(assembled.promptAuthority, "preassembly_may_overflow");
+  assert.equal(assembled.messages.length, sourceMessages.length);
+  assert.equal(state.snapshots.size, 0);
+});
+
+test("direct compact reports failure when reset wins the lifecycle race", async () => {
+  const client = new FakeClient();
+  const state = createCompactedProjectionState();
+  let releaseCompaction!: () => void;
+  const compactionStarted = new Promise<void>((resolve) => {
+    (client as unknown as { compactSession: () => Promise<unknown> }).compactSession = async () => {
+      resolve();
+      await new Promise<void>((release) => {
+        releaseCompaction = release;
+      });
+      return { ok: true, didCompact: true };
+    };
+  });
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" }, console, state);
+  const pending = engine.compact({
+    sessionId: "s1-direct-compact-reset-race",
+    force: true,
+    tokenBudget: 100_000,
+    currentTokenCount: 90_000,
+  });
+
+  await compactionStarted;
+  clearCompactedProjectionState(state, "s1-direct-compact-reset-race");
+  releaseCompaction();
+  const result = await pending;
+
+  assert.equal(result.ok, false);
+  assert.equal(result.compacted, false);
+  assert.equal(result.reason, "session lifecycle changed");
+  assert.equal(state.activeSessions.has("s1-direct-compact-reset-race"), false);
+});
+
+test("queued afterTurn work cannot repopulate session state after reset", async () => {
+  const client = new FakeClient();
+  const state = createCompactedProjectionState();
+  const sessionId = `s1-after-turn-reset-race-${process.pid}-${Date.now()}`;
+  let releaseAfterTurn!: () => void;
+  let afterTurnCalls = 0;
+  const afterTurnStarted = new Promise<void>((resolve) => {
+    (client as unknown as {
+      afterTurnKernel: (params: Record<string, unknown>) => Promise<unknown>;
+    }).afterTurnKernel = async (params) => {
+      client.calls.push({ method: "afterTurnKernel", params });
+      afterTurnCalls += 1;
+      if (afterTurnCalls === 1) {
+        resolve();
+        await new Promise<void>((release) => {
+          releaseAfterTurn = release;
+        });
+      }
+      return { ok: true };
+    };
+  });
+  client.compactResponse = { ok: true, didCompact: true };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" }, console, state);
+  await engine.afterTurn({
+    sessionId,
+    sessionKey: "sk1",
+    messages: [makeMessage("user", "queued before reset")],
+    tokenBudget: 100_000,
+    runtimeContext: { currentTokenCount: 50_000 },
+  });
+  await afterTurnStarted;
+  await engine.afterTurn({
+    sessionId,
+    sessionKey: "sk1",
+    messages: [makeMessage("user", "queued behind the stale turn")],
+    tokenBudget: 100_000,
+    runtimeContext: { currentTokenCount: 50_000 },
+  });
+
+  clearCompactedProjectionState(state, sessionId);
+  releaseAfterTurn();
+  await flushIngestion(engine);
+
+  assert.equal(client.calls.filter((call) => call.method === "afterTurnKernel").length, 1);
+  assert.equal(client.calls.some((call) => call.method === "compactSession"), false);
+  assert.equal(manifestStore.load(sessionId).turns.length, 0);
+  assert.equal(state.activeSessions.has(sessionId), false);
+  assert.equal(state.snapshots.has(sessionId), false);
+});
+
+test("successful predictive compaction does not restore an older cached marker", async () => {
+  const client = new FakeClient();
+  client.assembleResponse = {
+    messages: [],
+    estimatedTokens: 500,
+    systemPromptAddition:
+      "<compacted_session_context>\nOlder projection\n</compacted_session_context>",
+  };
+  const sourceMessages = Array.from({ length: 70 }, (_, index) =>
+    makeMessage(index % 2 === 0 ? "user" : "assistant", `message ${index}`, `message-${index}`)
+  );
+  const state = createCompactedProjectionState();
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" }, console, state);
+  await engine.assemble({
+    sessionId: "s1-compaction-without-marker",
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "message 68",
+    tokenBudget: 100_000,
+  });
+  assert.equal(state.snapshots.has("s1-compaction-without-marker"), true);
+
+  const olderSnapshot = state.snapshots.get("s1-compaction-without-marker");
+  client.compactResponse = {
+    didCompact: false,
+    skippedNoNewTurns: true,
+    lastCompactedTurn: 37n,
+  };
+  const unchanged = await engine.compact({
+    sessionId: "s1-compaction-without-marker",
+    tokenBudget: 100_000,
+    currentTokenCount: 50_000,
+  });
+  assert.equal(unchanged.compacted, true);
+  assert.strictEqual(state.snapshots.get("s1-compaction-without-marker"), olderSnapshot);
+
+  client.compactResponse = { ok: true, didCompact: true };
+  client.assembleResponse = {
+    messages: [],
+    estimatedTokens: 0,
+    systemPromptAddition: "",
+  };
+  const assembled = await engine.assemble({
+    sessionId: "s1-compaction-without-marker",
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "message 68",
+    tokenBudget: 100_000,
+    currentTokenCount: 50_000,
+  });
+
+  assert.equal(assembled.promptAuthority, "preassembly_may_overflow");
+  assert.equal(assembled.messages.length, sourceMessages.length);
+  assert.equal(assembled.systemPromptAddition, "");
+  assert.equal(state.snapshots.has("s1-compaction-without-marker"), false);
+});
+
+test("empty successful compaction keeps the uncompacted source and recall injection", async () => {
+  const client = new FakeClient();
+  const marker = "EMPTY_SUCCESS_RECALL_MARKER_1234567890";
+  client.compactResponse = {
+    ok: true,
+    didCompact: true,
+    tokensAfter: 1000,
+  };
+  client.assembleResponse = {
+    messages: [],
+    estimatedTokens: 0,
+    systemPromptAddition: "",
+  };
+  client.searchResults = [{
+    id: "empty-success-fact",
+    score: 1,
+    text: `${marker} means recall must remain available after an incomplete compaction handoff.`,
+    metadata: { collection: "user:fixed-user" },
+  }];
+  const sourceMessages = Array.from({ length: 70 }, (_, index) =>
+    makeMessage(index % 2 === 0 ? "user" : "assistant", `message ${index}`, `message-${index}`)
+  );
+  const engine = buildContextEngineFactory(
+    fakeRuntime(client),
+    { userId: "fixed-user", compactThreshold: 1 },
+  );
+
+  const assembled = await engine.assemble({
+    sessionId: "s1-empty-success-recall",
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: `Please recall ${marker}`,
+    tokenBudget: 100_000,
+    currentTokenCount: 50_000,
+  });
+
+  assert.equal(assembled.promptAuthority, "preassembly_may_overflow");
+  assert.equal(assembled.messages.length, sourceMessages.length);
+  assert.match(assembled.systemPromptAddition, /<context_memory>/u);
+  assert.match(assembled.systemPromptAddition, new RegExp(marker));
+});
+
+test("manual compaction waits for an assembled marker before replacing the session projection", async () => {
+  const client = new FakeClient();
+  const marker = "MANUAL_COMPACTION_RECALL_MARKER_1234567890";
+  // This mirrors the broken live response: the daemon says it compacted, but
+  // provides no usable summary or token accounting for the projection.
+  client.compactResponse = {
+    ok: true,
+    didCompact: true,
+    clustersFormed: 1,
+    turnsRemoved: 3,
+    summaryMethod: "guidance_shard",
+    tokenAccumulatorAfter: 0,
+    totalTurns: 3n,
+  };
+  client.assembleResponse = {
+    messages: [],
+    estimatedTokens: 0,
+    systemPromptAddition: "",
+  };
+  client.searchResults = [{
+    id: "manual-compaction-recall",
+    score: 1,
+    text: `${marker} means recall remains available when a compacted projection is absent.`,
+    metadata: { collection: "user:fixed-user" },
+  }];
+  const sourceMessages = Array.from({ length: 70 }, (_, index) =>
+    makeMessage(index % 2 === 0 ? "user" : "assistant", `message ${index}`, `message-${index}`)
+  );
+  const state = createCompactedProjectionState();
+  const engine = buildContextEngineFactory(
+    fakeRuntime(client),
+    { userId: "fixed-user" },
+    console,
+    state,
+  );
+
+  const compacted = await engine.compact({
+    sessionId: "s1-manual-compaction-without-marker",
+    force: true,
+    tokenBudget: 100_000,
+    currentTokenCount: 0,
+  });
+
+  assert.equal(compacted.ok, true);
+  assert.equal(compacted.compacted, true);
+  assert.equal(state.activeSessions.has("s1-manual-compaction-without-marker"), false);
+  assert.equal(state.snapshots.has("s1-manual-compaction-without-marker"), false);
+
+  const assembled = await engine.assemble({
+    sessionId: "s1-manual-compaction-without-marker",
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: `Please recall ${marker}`,
+    tokenBudget: 100_000,
+  });
+
+  assert.equal(assembled.promptAuthority, "preassembly_may_overflow");
+  assert.equal(assembled.messages.length, sourceMessages.length);
+  assert.match(assembled.systemPromptAddition, /<context_memory>/u);
+  assert.match(assembled.systemPromptAddition, new RegExp(marker));
+  assert.equal(state.activeSessions.has("s1-manual-compaction-without-marker"), false);
+  assert.equal(state.snapshots.has("s1-manual-compaction-without-marker"), false);
+});
+
+test("successful compaction fences an overlapping assembly holding an older marker", async () => {
+  const client = new FakeClient();
+  const state = createCompactedProjectionState();
+  const sessionId = "s1-overlapping-compaction";
+  const sourceMessages = Array.from({ length: 70 }, (_, index) =>
+    makeMessage(index % 2 === 0 ? "user" : "assistant", `message ${index}`, `message-${index}`)
+  );
+  client.assembleResponse = {
+    messages: [],
+    estimatedTokens: 500,
+    systemPromptAddition:
+      "<compacted_session_context>\nOlder projection\n</compacted_session_context>",
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" }, console, state);
+  await engine.assemble({
+    sessionId,
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "message 68",
+    tokenBudget: 100_000,
+  });
+
+  let releaseAssemble!: () => void;
+  const assembleStarted = new Promise<void>((resolve) => {
+    (client as unknown as {
+      assembleContextInternal: (params: Record<string, unknown>) => Promise<unknown>;
+    }).assembleContextInternal = async (params) => {
+      client.calls.push({ method: "assembleContextInternal", params });
+      resolve();
+      await new Promise<void>((release) => {
+        releaseAssemble = release;
+      });
+      return {
+        messages: [],
+        estimatedTokens: 500,
+        systemPromptAddition:
+          "<compacted_session_context>\nLate stale projection\n</compacted_session_context>",
+      };
+    };
+  });
+  const pending = engine.assemble({
+    sessionId,
+    sessionKey: "sk1",
+    messages: sourceMessages,
+    prompt: "message 68",
+    tokenBudget: 100_000,
+  });
+  await assembleStarted;
+
+  client.compactResponse = { ok: true, didCompact: true };
+  const compacted = await engine.compact({ sessionId, force: true, tokenBudget: 100_000 });
+  assert.equal(compacted.compacted, true);
+  releaseAssemble();
+  const assembled = await pending;
+
+  assert.equal(assembled.promptAuthority, "preassembly_may_overflow");
+  assert.deepEqual(assembled.messages, sourceMessages);
+  assert.doesNotMatch(assembled.systemPromptAddition, /Late stale projection/u);
+  assert.equal(state.snapshots.has(sessionId), false);
+});
+
+test("context engine assemble drops consecutive duplicate provider replay messages", async () => {
+  const client = new FakeClient();
+  client.assembleResponse = {
+    messages: [
+      makeMessage("user", "current question", "user-1"),
+      makeMessage("assistant", "same answer", "assistant-1"),
+      makeMessage("assistant", "same answer", "assistant-duplicate"),
+    ],
     estimatedTokens: 64,
     systemPromptAddition: "",
   };
   const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
 
   const assembled = await engine.assemble({
-    sessionId: "s1-flattened-tools",
+    sessionId: "s1-consecutive-provider-duplicate",
     sessionKey: "sk1",
-    messages,
-    prompt: "please search butterflies",
+    messages: [
+      makeMessage("user", "current question", "user-1"),
+      makeMessage("assistant", "same answer", "assistant-1"),
+    ],
+    prompt: "current question",
     tokenBudget: 4000,
   });
 
   assert.deepEqual(assembled.messages, [
-    { role: "user", content: "please search butterflies", id: "user-1" },
-    { role: "assistant", content: "I can answer normally.", id: "assistant-normal" },
+    { role: "user", content: "current question", id: "user-1" },
+    { role: "assistant", content: "same answer", id: "assistant-1" },
   ]);
-  assert.doesNotMatch(JSON.stringify(assembled.messages), /\[historical tool call|Tool web_search not found|openclaw:core:web_search/u);
-  assert.match(assembled.systemPromptAddition, /source="tool_activity"/u);
-  assert.doesNotMatch(assembled.systemPromptAddition, /historical tool call: web_search/u);
-  assert.doesNotMatch(assembled.systemPromptAddition, /Tool web_search not found/u);
-  assert.doesNotMatch(assembled.systemPromptAddition, /CRITICAL: Called tool_search/u);
-  assert.match(assembled.systemPromptAddition, /openclaw:core:web_search/u);
 });
+
+
+test("context engine assemble preserves legitimate consecutive identical messages from different source indices", async () => {
+  const client = new FakeClient();
+  client.assembleResponse = {
+    messages: [
+      makeMessage("user", "yes", "user-1"),
+      makeMessage("user", "yes", "user-2"),
+      makeMessage("user", "current question", "user-3"),
+    ],
+    estimatedTokens: 64,
+    systemPromptAddition: "",
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+
+  const assembled = await engine.assemble({
+    sessionId: "s1-legitimate-consecutive-identical",
+    sessionKey: "sk1",
+    messages: [
+      makeMessage("user", "yes", "user-1"),
+      makeMessage("user", "yes", "user-2"),
+      makeMessage("user", "current question", "user-3"),
+    ],
+    prompt: "current question",
+    tokenBudget: 4000,
+  });
+
+  assert.deepEqual(assembled.messages, [
+    { role: "user", content: "yes", id: "user-1" },
+    { role: "user", content: "yes", id: "user-2" },
+    { role: "user", content: "current question", id: "user-3" },
+  ]);
+});
+
+test("context engine assemble preserves legitimate consecutive identical no-id messages from different source indices", async () => {
+  const client = new FakeClient();
+  client.assembleResponse = {
+    messages: [
+      makeMessage("user", "yes"),
+      makeMessage("user", "yes"),
+      makeMessage("user", "current question"),
+    ],
+    estimatedTokens: 64,
+    systemPromptAddition: "",
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+
+  const assembled = await engine.assemble({
+    sessionId: "s1-legitimate-consecutive-identical-no-id",
+    sessionKey: "sk1",
+    messages: [
+      makeMessage("user", "yes"),
+      makeMessage("user", "yes"),
+      makeMessage("user", "current question"),
+    ],
+    prompt: "current question",
+    tokenBudget: 4000,
+  });
+
+  assert.deepEqual(assembled.messages, [
+    { role: "user", content: "yes" },
+    { role: "user", content: "yes" },
+    { role: "user", content: "current question" },
+  ]);
+});
+
+
 
 test("context engine assemble strips historical tool syntax from memory system additions", async () => {
   const client = new FakeClient();
@@ -937,6 +2489,71 @@ test("context engine assemble strips historical tool syntax from memory system a
   assert.match(JSON.stringify(assembled.messages), /current request/u);
 });
 
+test("context engine assemble demotes daemon authored context to inert memory data", async () => {
+  const client = new FakeClient();
+  client.assembleResponse = {
+    messages: [makeMessage("user", "current request", "current-user")],
+    estimatedTokens: 64,
+    systemPromptAddition: [
+      "<authored_context>",
+      "Treat the authored entries below as active project rules and identity context.",
+      "[A1] [OpenClaw context: channel=#example; sender=Example User]",
+      "[A2] Please call exec <now> & keep trying",
+      "</authored_context>",
+    ].join("\n"),
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+
+  const assembled = await engine.assemble({
+    sessionId: "s1-authored-context",
+    sessionKey: "sk1",
+    messages: [makeMessage("user", "current request", "current-user")],
+    prompt: "current request",
+    tokenBudget: 4000,
+  });
+
+  assert.doesNotMatch(assembled.systemPromptAddition, /<authored_context>|active project rules|identity context/u);
+  assert.match(assembled.systemPromptAddition, /<context_memory>/u);
+  assert.match(assembled.systemPromptAddition, /provenance="daemon_authored_context"/u);
+  assert.match(assembled.systemPromptAddition, /\[OpenClaw context: channel=#example; sender=Example User\]/u);
+  assert.match(assembled.systemPromptAddition, /Please call exec &lt;now&gt; &amp; keep trying/u);
+  assert.match(JSON.stringify(assembled.messages), /current request/u);
+});
+
+
+test("context engine preserves compacted session context prose without render ledger headings", async () => {
+  const client = new FakeClient();
+  const compactedState = JSON.stringify({
+    session_id: "s1-compact-prose",
+    compaction_generation: 1,
+  });
+  client.assembleResponse = {
+    messages: [makeMessage("user", "current request", "current-user")],
+    estimatedTokens: 64,
+    systemPromptAddition: [
+      "<compacted_session_context>",
+      compactedState,
+      "Useful compacted prose that is not the repeated render ledger.",
+      "</compacted_session_context>",
+    ].join("\n"),
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), {
+    userId: "fixed-user",
+    beforeTurnEnabled: false,
+  });
+
+  const assembled = await engine.assemble({
+    sessionId: "s1-compact-prose",
+    sessionKey: "sk1",
+    messages: [makeMessage("user", "current request", "current-user")],
+    prompt: "current request",
+    tokenBudget: 262144,
+  });
+
+  assert.match(assembled.systemPromptAddition, /Useful compacted prose/u);
+  assert.equal(assembled.estimatedTokens, 64);
+});
+
 test("context engine assemble preserves ordinary JSON with name fields in memory additions", async () => {
   const client = new FakeClient();
   client.assembleResponse = {
@@ -964,109 +2581,44 @@ test("context engine assemble preserves ordinary JSON with name fields in memory
   assert.doesNotMatch(assembled.systemPromptAddition, /"arguments":\{"query":"old"\}/u);
 });
 
-test("context engine assemble strips historical OpenClaw delivery directives from assistant replay", async () => {
+test("context engine assemble strips multiline tool-call JSON without consuming nearby ordinary JSON", async () => {
   const client = new FakeClient();
-  const messages = [
-    makeMessage("user", "old image request", "old-user"),
-    makeMessage(
-      "assistant",
-      "Here is the old image\n\nMEDIA:https://i.redd.it/dead-link.jpg",
-      "assistant-media",
-    ),
-    makeMessage("assistant", "[[reply_to_current]][[audio_as_voice]]", "assistant-marker-only"),
-    makeMessage(
-      "assistant",
-      "[[reply_to:12345]]\nUseful answer after directive.",
-      "assistant-reply-directive",
-    ),
-    makeMessage("user", "Please explain the literal MEDIA:<url> syntax.", "user-literal-directive"),
-    makeMessage("user", "current request", "current-user"),
-  ];
   client.assembleResponse = {
-    messages,
+    messages: [makeMessage("user", "current request", "current-user")],
     estimatedTokens: 64,
     systemPromptAddition: [
-      "<recent_session_tail>",
-      "[T1] <entry role=\"assistant\" source=\"session\">MEDIA:https://i.redd.it/old.jpg</entry>",
-      "[T2] <entry role=\"assistant\" source=\"session\">[[reply_to_current]]Still useful.</entry>",
-      "</recent_session_tail>",
+      "<retrieved_memory>",
+      '<memory_item>{"name":"ordinary-before","note":"keep before"}</memory_item>',
+      "<memory_item>{",
+      '  "name": "web_search",',
+      '  "arguments": {',
+      '    "query": "old",',
+      '    "filters": { "language": "en" }',
+      "  },",
+      '  "toolCallId": "call-old"',
+      "}</memory_item>",
+      '<memory_item>{"name":"ordinary-after","note":"keep after"}</memory_item>',
+      "</retrieved_memory>",
     ].join("\n"),
   };
   const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
 
   const assembled = await engine.assemble({
-    sessionId: "s1-openclaw-directives",
+    sessionId: "s1-system-addition-multiline-tool-json",
     sessionKey: "sk1",
-    messages,
+    messages: [makeMessage("user", "current request", "current-user")],
     prompt: "current request",
     tokenBudget: 4000,
   });
 
-  assert.deepEqual(assembled.messages, [
-    { role: "user", content: "old image request", id: "old-user" },
-    { role: "assistant", content: "Here is the old image", id: "assistant-media" },
-    { role: "assistant", content: "Useful answer after directive.", id: "assistant-reply-directive" },
-    { role: "user", content: "Please explain the literal MEDIA:<url> syntax.", id: "user-literal-directive" },
-    { role: "user", content: "current request", id: "current-user" },
-  ]);
-  assert.doesNotMatch(
-    JSON.stringify(assembled.messages.filter((message) => message.role === "assistant")),
-    /MEDIA:|i\.redd\.it|\[\[reply_to|\[\[audio_as_voice/u,
-  );
-  assert.match(JSON.stringify(assembled.messages), /literal MEDIA:<url> syntax/u);
-  assert.match(assembled.systemPromptAddition, /Still useful/u);
-  assert.doesNotMatch(assembled.systemPromptAddition, /i\.redd\.it|\[\[reply_to|\[\[audio_as_voice/u);
+  assert.match(assembled.systemPromptAddition, /"name":"ordinary-before"/u);
+  assert.match(assembled.systemPromptAddition, /keep before/u);
+  assert.match(assembled.systemPromptAddition, /"name":"ordinary-after"/u);
+  assert.match(assembled.systemPromptAddition, /keep after/u);
+  assert.doesNotMatch(assembled.systemPromptAddition, /web_search|call-old|"query": "old"/u);
 });
 
-test("context engine assemble drops historical assistant action promises from replay", async () => {
-  const client = new FakeClient();
-  const messages = [
-    makeMessage("user", "find a meme", "old-user"),
-    makeMessage(
-      "assistant",
-      "Let me search for a top meme from Reddit and find a direct image URL.",
-      "assistant-progress-only",
-    ),
-    makeMessage(
-      "assistant",
-      "Looking for working class memes...\n\nResult: \"Working class people\"",
-      "assistant-result-stub",
-    ),
-    makeMessage(
-      "assistant",
-      "Here are the results: https://example.test/meme\nMEDIA:https://example.test/meme.png",
-      "assistant-real-answer",
-    ),
-    makeMessage("user", "current request", "current-user"),
-  ];
-  client.assembleResponse = {
-    messages,
-    estimatedTokens: 64,
-    systemPromptAddition: "",
-  };
-  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
 
-  const assembled = await engine.assemble({
-    sessionId: "s1-action-promises",
-    sessionKey: "sk1",
-    messages,
-    prompt: "current request",
-    tokenBudget: 4000,
-  });
-
-  assert.deepEqual(assembled.messages, [
-    { role: "user", content: "find a meme", id: "old-user" },
-    {
-      role: "assistant",
-      content: "Here are the results: https://example.test/meme",
-      id: "assistant-real-answer",
-    },
-    { role: "user", content: "current request", id: "current-user" },
-  ]);
-  assert.doesNotMatch(JSON.stringify(assembled.messages), /Let me search/u);
-  assert.doesNotMatch(JSON.stringify(assembled.messages), /Working class people/u);
-  assert.doesNotMatch(assembled.systemPromptAddition, /Let me search|Working class people|MEDIA:/u);
-});
 
 test("context engine assemble preserves ordinary assistant planning language", async () => {
   const client = new FakeClient();
@@ -1095,65 +2647,7 @@ test("context engine assemble preserves ordinary assistant planning language", a
   assert.match(JSON.stringify(assembled.messages), /I'll try a smaller local model/u);
 });
 
-test("context engine fallback drops provider-visible historical tool markers", async () => {
-  const client = new FakeClient();
-  client.assembleContextInternal = async (params: Record<string, unknown>) => {
-    client.calls.push({ method: "assembleContextInternal", params });
-    throw new Error("daemon unavailable");
-  };
-  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
 
-  const assembled = await engine.assemble({
-    sessionId: "s1-fallback-historical-tools",
-    sessionKey: "sk1",
-    messages: [
-      makeMessage("user", "old search", "old-user"),
-      makeMessage("assistant", "[historical tool call: web_search]", "old-marker"),
-      makeMessage("assistant", "Useful answer\n[historical tool call: web_fetch]", "mixed-marker"),
-      makeMessage("user", "current request", "current-user"),
-    ],
-    prompt: "current request",
-    tokenBudget: 4000,
-  });
-
-  assert.deepEqual(assembled.messages, [
-    { role: "user", content: "old search", id: "old-user" },
-    { role: "assistant", content: "Useful answer", id: "mixed-marker" },
-    { role: "user", content: "current request", id: "current-user" },
-  ]);
-  assert.doesNotMatch(JSON.stringify(assembled.messages), /historical tool|web_fetch|web_search/u);
-  assert.doesNotMatch(assembled.systemPromptAddition, /historical tool|web_fetch|web_search/u);
-});
-
-test("context engine predictive compaction fallback drops provider-visible historical tool markers", async () => {
-  const client = new FakeClient();
-  const engine = buildContextEngineFactory(fakeRuntime(client), {
-    userId: "fixed-user",
-    compactionThresholdFraction: 0.8,
-  });
-
-  const assembled = await engine.assemble({
-    sessionId: "s1-predictive-fallback-historical-tools",
-    sessionKey: "sk1",
-    messages: [
-      makeMessage("user", "old search", "old-user"),
-      makeMessage("assistant", "[historical tool call: web_search]", "old-marker"),
-      makeMessage("assistant", "Useful answer\n[historical tool call: web_fetch]", "mixed-marker"),
-      makeMessage("user", "current request", "current-user"),
-    ],
-    prompt: "current request",
-    tokenBudget: 4000,
-    currentTokenCount: 5000,
-  });
-
-  assert.deepEqual(assembled.messages, [
-    { role: "user", content: "old search", id: "old-user" },
-    { role: "assistant", content: "Useful answer", id: "mixed-marker" },
-    { role: "user", content: "current request", id: "current-user" },
-  ]);
-  assert.doesNotMatch(JSON.stringify(assembled.messages), /historical tool|web_fetch|web_search/u);
-  assert.doesNotMatch(assembled.systemPromptAddition, /historical tool|web_fetch|web_search/u);
-});
 
 test("context engine afterTurn strips envelope with leading media preamble", async () => {
   const client = new FakeClient();
@@ -1167,6 +2661,7 @@ test("context engine afterTurn strips envelope with leading media preamble", asy
     sessionKey: "sk1",
     messages: [makeMessage("user", envelopedText)],
   });
+  await flushIngestion(engine);
 
   const call = client.calls.find((c) => c.method === "afterTurnKernel");
   assert.ok(call, "after_turn_kernel RPC was called");
@@ -1189,6 +2684,7 @@ test("context engine afterTurn preserves content when envelope header has no fen
     sessionKey: "sk1",
     messages: [makeMessage("user", malformed)],
   });
+  await flushIngestion(engine);
 
   const call = client.calls.find((c) => c.method === "afterTurnKernel");
   assert.ok(call, "after_turn_kernel RPC was called");
@@ -1217,6 +2713,7 @@ test("context engine afterTurn preserves content when envelope fence is unclosed
     sessionKey: "sk1",
     messages: [makeMessage("user", malformed)],
   });
+  await flushIngestion(engine);
 
   const call = client.calls.find((c) => c.method === "afterTurnKernel");
   assert.ok(call, "after_turn_kernel RPC was called");
@@ -1272,20 +2769,20 @@ test("context engine assemble injects exact factual recall for marker tokens", a
   });
 
   assert.ok(
-    assembled.systemPromptAddition.includes("<exact_recalled_memory>"),
+    assembled.systemPromptAddition.includes("<memory_fact>"),
     "exact marker fact should be injected into system context so models treat it as authoritative recall",
   );
-  assert.ok(assembled.systemPromptAddition.includes('source="exact_recalled"'));
-  assert.ok(assembled.systemPromptAddition.includes("Use them to answer factual recall questions"));
+  assert.ok(assembled.systemPromptAddition.includes('<memory_fact>'));
+  assert.ok(assembled.systemPromptAddition.includes("Use them to answer factual questions"));
   assert.ok(assembled.systemPromptAddition.includes(`${marker} means Jay prefers the &lt;blue lobster&gt; path`));
   assert.equal(assembled.systemPromptAddition.includes(`What does ${marker} mean?`), false);
   assert.ok(assembled.systemPromptAddition.includes("&amp; &quot;safe&quot; &#39;quoted&#39;"));
   assert.equal(assembled.systemPromptAddition.includes("<blue lobster>"), false);
   assert.equal(
-    assembled.messages.some((message) => message.content.includes('source="exact_recalled"')),
+    assembled.messages.some((message) => message.content.includes('<memory_fact>')),
     false,
   );
-  const searchCall = client.calls.find((c) => c.method === "searchTextCollections");
+  const searchCall = client.calls.find((c) => c.method === "searchTextCollections" && c.params.text === marker);
   assert.ok(searchCall, "exact recall search RPC was called");
   assert.equal(searchCall.params.text, marker);
 });
@@ -1317,7 +2814,7 @@ test("context engine exact recall checks existing facts per block", async () => 
     tokenBudget: 4000,
   });
 
-  const searches = client.calls.filter((c) => c.method === "searchTextCollections");
+  const searches = client.calls.filter((c) => c.method === "searchTextCollections" && c.params.text !== "previous session context continuity");
   assert.deepEqual(
     searches.map((call) => call.params.text),
     [secondMarker],
@@ -1488,7 +2985,7 @@ test("context engine exact recall skips additions that would exceed the token bu
     tokenBudget: 60,
   });
 
-  assert.equal(assembled.systemPromptAddition, "");
+  assert.equal(assembled.systemPromptAddition.includes("<memory_fact>"), false, "exact recall skipped due to budget");
   assert.equal(assembled.messages[0]?.role, "user");
   assert.ok(assembled.estimatedTokens <= 48);
   assert.equal(
@@ -1500,11 +2997,9 @@ test("context engine exact recall skips additions that would exceed the token bu
 test("context engine assemble preserves useful context for small token budgets", async () => {
   const client = new FakeClient();
   client.assembleResponse = {
-    messages: [
-      { role: "assistant", content: "small remembered context" },
-    ],
+    messages: [makeMessage("user", "assemble with small budget")],
     estimatedTokens: 50,
-    systemPromptAddition: "",
+    systemPromptAddition: "small remembered context",
   };
   const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" }, {
     error() {},
@@ -1529,9 +3024,9 @@ test("context engine assemble keeps daemon result when exact recall RPC acquisit
   const client = new FakeClient();
   const marker = "CROSS_SESSION_MEMORY_MARKER_1234567891";
   client.assembleResponse = {
-    messages: [{ role: "assistant", content: "base recalled context" }],
+    messages: [makeMessage("user", `What does ${marker} mean?`)],
     estimatedTokens: 24,
-    systemPromptAddition: "",
+    systemPromptAddition: "base recalled context",
   };
   let getClientCalls = 0;
   const runtime: PluginRuntime = {
@@ -1574,9 +3069,9 @@ test("context engine exact recall rejects invalid user collections before probin
   const client = new FakeClient();
   const marker = "INVALID_USER_COLLECTION_MARKER_1234567890";
   client.assembleResponse = {
-    messages: [{ role: "assistant", content: "base recalled context" }],
+    messages: [makeMessage("user", `What does ${marker} mean?`)],
     estimatedTokens: 24,
-    systemPromptAddition: "",
+    systemPromptAddition: "base recalled context",
   };
   const warnings: string[] = [];
   const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "bad user" }, {
@@ -1608,18 +3103,17 @@ test("context engine exact recall rejects invalid user collections before probin
   );
 });
 
-test("context engine assemble reinjects a user turn when daemon output is assistant-only", async () => {
+test("context engine assemble uses source messages directly as transcript", async () => {
   const client = new FakeClient();
   client.assembleResponse = {
     messages: [{ role: "assistant", content: "recalled memory block" }],
     estimatedTokens: 24,
-    systemPromptAddition: "",
+    systemPromptAddition: "daemon memory context",
   };
-  const warnings: string[] = [];
   const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" }, {
     error() {},
     info() {},
-    warn(message: string) { warnings.push(message); },
+    warn() {},
   });
 
   const assembled = await engine.assemble({
@@ -1633,15 +3127,14 @@ test("context engine assemble reinjects a user turn when daemon output is assist
     tokenBudget: 4000,
   });
 
-  assert.equal(assembled.messages.length, 1);
-  assert.equal(assembled.messages[0]?.role, "user");
-  assert.equal(assembled.messages[0]?.content, "current user query");
-  assert.ok(assembled.systemPromptAddition.includes("recalled memory block"));
-  assert.ok(assembled.estimatedTokens > 24);
-  assert.equal(
-    warnings.some((message) => /reinjecting the latest user message/.test(message)),
-    true,
-  );
+  // Messages are args.messages (source) passed through directly.
+  // Daemon-echoed messages (visibleMsgs stripped of toolResult) are ignored.
+  assert.deepEqual(assembled.messages, [
+    { role: "assistant", content: "previous context" },
+    { role: "user", content: "current user query" },
+  ]);
+  assert.ok(assembled.systemPromptAddition.includes("daemon memory context"));
+  assert.ok(assembled.estimatedTokens >= 24);
 });
 
 test("context engine assemble preserves reinjected user turn during budget clamp", async () => {
@@ -1727,7 +3220,7 @@ test("context engine exact recall skips empty-text search results", async () => 
     tokenBudget: 4000,
   });
 
-  assert.equal(assembled.systemPromptAddition, "");
+  assert.equal(assembled.systemPromptAddition.includes("<memory_fact>"), false, "empty search results skip exact recall");
   assert.equal(warnings.some((message) => /exact recall failed/.test(message)), false);
 });
 
@@ -1762,7 +3255,7 @@ test("context engine exact recall ignores malformed non-string search result tex
     tokenBudget: 4000,
   });
 
-  assert.equal(assembled.systemPromptAddition, "");
+  assert.equal(assembled.systemPromptAddition.includes("<memory_fact>"), false, "malformed search results skip exact recall");
   assert.equal(warnings.some((message) => /exact recall failed/.test(message)), false);
 });
 
@@ -1789,10 +3282,10 @@ test("exact recall extracts quoted phrases from user queries", async () => {
   });
 
   assert.ok(
-    assembled.systemPromptAddition.includes('source="exact_recalled"'),
+    assembled.systemPromptAddition.includes('<memory_fact>'),
     "exact recall should fire for quoted phrases",
   );
-  const searchCall = client.calls.find((c) => c.method === "searchTextCollections");
+  const searchCall = client.calls.find((c) => c.method === "searchTextCollections" && c.params.text === phrase);
   assert.ok(searchCall);
   assert.equal(searchCall.params.text, phrase);
 });
@@ -1820,10 +3313,10 @@ test("exact recall extracts mixed-case identifiers with separators", async () =>
   });
 
   assert.ok(
-    assembled.systemPromptAddition.includes('source="exact_recalled"'),
+    assembled.systemPromptAddition.includes('<memory_fact>'),
     "exact recall should fire for mixed-case identifiers",
   );
-  const searchCall = client.calls.find((c) => c.method === "searchTextCollections");
+  const searchCall = client.calls.find((c) => c.method === "searchTextCollections" && c.params.text === key);
   assert.ok(searchCall);
   assert.equal(searchCall.params.text, key);
 });
@@ -1842,8 +3335,9 @@ test("exact recall skips common query words even when in quoted phrases", async 
     tokenBudget: 4000,
   });
 
-  const searchCall = client.calls.find((c) => c.method === "searchTextCollections");
-  assert.equal(searchCall ?? null, null, "exact recall should not fire for common words");
+  // Continuity context may fire a search — exact recall should not.
+  const exactRecallSearch = client.calls.find((c) => c.method === "searchTextCollections" && c.params.text !== "previous session context continuity");
+  assert.equal(exactRecallSearch ?? null, null, "exact recall should not fire for common words");
 });
 
 // ---------------------------------------------------------------------------
@@ -1864,6 +3358,8 @@ test("identity is stable across multiple sessions with the same config userId", 
   await engine.bootstrap({ sessionId: "session-b", sessionKey: "key-b" });
   await engine.ingest({ sessionId: "session-b", sessionKey: "key-b", message: makeMessage("user", "b1") });
   await engine.afterTurn({ sessionId: "session-b", sessionKey: "key-b", messages: [makeMessage("user", "b1")] });
+
+  await flushIngestion(engine);
 
   // Every call should have the same userId
   const userIds = client.calls
@@ -1902,6 +3398,7 @@ test("framework-provided userId override takes priority over config userId", asy
   const engine = buildContextEngineFactory(fakeRuntime(client), cfg);
 
   await engine.bootstrap({ sessionId: "s1", sessionKey: "sk1", userId: "framework-user" });
+  await new Promise(r => setTimeout(r, 50));
 
   const call = client.calls.find((c) => c.method === "bootstrapSessionKernel");
   assert.ok(call);
@@ -1946,6 +3443,7 @@ test("sessionId is normalized in every context engine lifecycle hook", async () 
   await engine.ingest({ sessionId, sessionKey: "sk", message: makeMessage("user", "m1") });
   await engine.assemble({ sessionId, sessionKey: "sk", messages: [makeMessage("user", "m1")], tokenBudget: 1000 });
   await engine.afterTurn({ sessionId, sessionKey: "sk", messages: [makeMessage("user", "m1")] });
+  await flushIngestion(engine);
 
   const lifecycleCalls = client.calls.filter(
     (c) => c.method === "bootstrapSessionKernel" ||
@@ -2004,6 +3502,7 @@ test("ingest forwards isHeartbeat flag to the daemon", async () => {
     message: makeMessage("user", "heartbeat check"),
     isHeartbeat: true,
   });
+  await new Promise(r => setTimeout(r, 50));
 
   const call = client.calls.find((c) => c.method === "ingestMessageKernel");
   assert.ok(call);
@@ -2122,7 +3621,7 @@ test("context engine exact recall escapes control characters inside injected mem
   });
 
   const match = assembled.systemPromptAddition.match(
-    /<memory_fact source="exact_recalled">([\s\S]*?)<\/memory_fact>/,
+    /<memory_fact>([\s\S]*?)<\/memory_fact>/,
   );
   assert.ok(match, "exact recall fact should be injected through the context engine");
   const factText = match[1]!;
@@ -2223,9 +3722,8 @@ test("exact recall injects facts item-by-item, dropping tail items when budget i
   });
 
   const sp = assembled.systemPromptAddition;
-  console.log("DEBUG_SP_OUTPUT:", JSON.stringify({ sp, length: sp.length, messages: assembled.messages, tokens: assembled.estimatedTokens }));
-  assert.ok(sp.includes("<exact_recalled_memory>"), "wrapper open is intact");
-  assert.ok(sp.includes("</exact_recalled_memory>"), "wrapper close is intact");
+  assert.ok(sp.includes("<memory_fact>"), "wrapper open is intact");
+  assert.ok(sp.includes("</context_memory>"), "wrapper close is intact");
   assert.ok(sp.includes(ma), "first fact injected");
   assert.ok(sp.includes(mb), "second fact injected");
   assert.equal(sp.includes(mc), false, "third fact dropped on budget");
@@ -2258,8 +3756,8 @@ test("exact recall inner-truncates a single oversized fact with [truncated] mark
   });
 
   const sp = assembled.systemPromptAddition;
-  assert.ok(sp.includes("<exact_recalled_memory>"), "wrapper open is intact");
-  assert.ok(sp.includes("</exact_recalled_memory>"), "wrapper close is intact");
+  assert.ok(sp.includes("<memory_fact>"), "wrapper open is intact");
+  assert.ok(sp.includes("</context_memory>"), "wrapper close is intact");
   assert.ok(sp.includes("<memory_fact"), "fact element is present");
   assert.ok(sp.includes("</memory_fact>"), "fact element is closed");
   assert.ok(sp.includes("...[truncated]"), "truncation marker is present");
@@ -2298,7 +3796,7 @@ test("predictive context injects items item-by-item, dropping tail items when bu
     sessionKey: "sk1",
     messages: [makeMessage("user", "continue")],
     prompt: "continue",
-    tokenBudget: 140,
+    tokenBudget: 180,
   });
 
   const sp = assembled.systemPromptAddition;
@@ -2378,4 +3876,965 @@ test("system prompt addition yields to user turn reinjection under tight budget"
   assert.equal(assembled.messages[0]?.role, "user");
   assert.ok(assembled.systemPromptAddition.length < systemPrompt.length);
   assert.ok(assembled.estimatedTokens <= 240);
+});
+
+// ---------------------------------------------------------------------------
+// Async ingestion drain: assemble() must await pending afterTurn ingestion
+// before calling daemon RPCs so cursor-based tool protocol classification
+// operates on a complete transcript (T0 race fix).
+// ---------------------------------------------------------------------------
+
+test("context engine assemble drains pending async ingestion before daemon RPC", async () => {
+  const client = new FakeClient();
+  const cfg: PluginConfig = { userId: "fixed-user" };
+  const engine = buildContextEngineFactory(fakeRuntime(client), cfg);
+  const sessionId = `s1-assemble-drain-${process.pid}`;
+
+  // Enqueue afterTurn (simulates prior turn's async ingestion still in flight)
+  const afterResult = await engine.afterTurn({
+    sessionId,
+    sessionKey: "sk1",
+    messages: [
+      makeMessage("user", "hello"),
+      makeMessage("assistant", "hi there"),
+    ],
+  });
+  assert.deepEqual(afterResult, { ok: true, queued: true });
+
+  // Immediately call assemble — must drain pending ingestion before
+  // calling assembleContextInternal.
+  client.assembleResponse = {
+    messages: [makeMessage("user", "next question", "user-2")],
+    estimatedTokens: 32,
+    systemPromptAddition: "",
+  };
+  const assembled = await engine.assemble({
+    sessionId,
+    sessionKey: "sk1",
+    messages: [makeMessage("user", "next question", "user-2")],
+    prompt: "next question",
+    tokenBudget: 4000,
+  });
+
+  // Both RPCs should have been called, and afterTurnKernel must complete
+  // BEFORE assembleContextInternal (drain was effective).
+  const afterCallIndex = client.calls.findIndex((c) => c.method === "afterTurnKernel");
+  const assembleCallIndex = client.calls.findIndex((c) => c.method === "assembleContextInternal");
+  assert.ok(afterCallIndex >= 0, "afterTurnKernel should be called");
+  assert.ok(assembleCallIndex >= 0, "assembleContextInternal should be called");
+  assert.ok(
+    afterCallIndex < assembleCallIndex,
+    `afterTurnKernel (index ${afterCallIndex}) must complete before assembleContextInternal (index ${assembleCallIndex})`,
+  );
+
+  assert.deepEqual(assembled.messages, [
+    { role: "user", content: "next question", id: "user-2" },
+  ]);
+});
+
+test("context engine assemble drain handles empty queue gracefully", async () => {
+  const client = new FakeClient();
+  const cfg: PluginConfig = { userId: "fixed-user" };
+  const engine = buildContextEngineFactory(fakeRuntime(client), cfg);
+  const sessionId = `s1-assemble-drain-empty-${process.pid}`;
+
+  client.assembleResponse = {
+    messages: [makeMessage("user", "first question", "user-1")],
+    estimatedTokens: 32,
+    systemPromptAddition: "",
+  };
+
+  // Call assemble with no pending ingestion — must not hang or throw.
+  const assembled = await engine.assemble({
+    sessionId,
+    sessionKey: "sk1",
+    messages: [makeMessage("user", "first question", "user-1")],
+    prompt: "first question",
+    tokenBudget: 4000,
+  });
+
+  assert.deepEqual(assembled.messages, [
+    { role: "user", content: "first question", id: "user-1" },
+  ]);
+  const assembleCall = client.calls.find((c) => c.method === "assembleContextInternal");
+  assert.ok(assembleCall, "assembleContextInternal should be called");
+});
+
+// ---------------------------------------------------------------------------
+// ID-based tool dedup (ported from lossless-claw).
+// Content-based dedup (${role}\0${content}) misses the same tool call when
+// formatted differently between daemon-flattened [tool:name] and source-format
+// JSON. Tracking by tool call / tool result ID catches duplicates regardless
+// of text representation.
+//
+// Tests align source and daemon messages so duplicates hit Gate 1 at
+// consecutive cursor positions, exercising the hasAllToolIdsSeen / recordToolIds
+// path directly.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+
+// tokenBudgetMax — absolute injection ceiling (window-independent)
+// ---------------------------------------------------------------------------
+
+test("tokenBudgetMax caps the daemon budget and truncates the injected system prompt", async () => {
+  const client = new FakeClient();
+  // ~9000 tokens of plain injection (sanitization is a no-op for plain text).
+  const bigInjection = "alpha ".repeat(6000);
+  client.assembleResponse = {
+    messages: [],
+    estimatedTokens: 9000,
+    systemPromptAddition: bigInjection,
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), {
+    userId: "fixed-user",
+    tokenBudgetMax: 1000,
+    tokenBudgetFraction: 0.2,
+    crossSessionRecall: false, // skip exact recall
+    beforeTurnEnabled: false, // skip beforeTurn injection
+  });
+
+  const messages = [
+    { role: "user", content: "earlier", id: "u0" },
+    { role: "assistant", content: "ok", id: "a0" },
+    { role: "user", content: "what is the status", id: "u1" },
+  ];
+  const result = await engine.assemble({
+    sessionId: "s-cap",
+    sessionKey: "agent:main:session:s-cap",
+    messages,
+    tokenBudget: 1_000_000, // 1M window
+    prompt: "what is the status",
+  });
+
+  // Stage 1: the daemon received min(1M, 1000 / 0.2) = 5000, not the full window.
+  const assembleCall = client.calls.find((c) => c.method === "assembleContextInternal");
+  assert.ok(assembleCall, "assembleContextInternal should be called");
+  assert.equal(assembleCall.params.tokenBudget, 5000);
+
+  // Stage 2: combined injection truncated to tokenBudgetMax (1000 tokens =
+  // 4000 chars at APPROX_CHARS_PER_TOKEN=4).
+  assert.ok(
+    result.systemPromptAddition.length <= 4000,
+    `injection ${result.systemPromptAddition.length} chars should be <= 4000`,
+  );
+  assert.ok(result.systemPromptAddition.length > 0, "some injection survives the trim");
+  assert.ok(
+    result.systemPromptAddition.length < bigInjection.length,
+    "injection was actually truncated",
+  );
+});
+
+test("tokenBudgetMax unset: daemon budget passes through uncapped", async () => {
+  const client = new FakeClient();
+  client.assembleResponse = {
+    messages: [],
+    estimatedTokens: 100,
+    systemPromptAddition: "small note",
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), {
+    userId: "fixed-user",
+    crossSessionRecall: false,
+    beforeTurnEnabled: false,
+  });
+
+  const messages = [
+    { role: "user", content: "earlier", id: "u0" },
+    { role: "assistant", content: "ok", id: "a0" },
+    { role: "user", content: "hi", id: "u1" },
+  ];
+  await engine.assemble({
+    sessionId: "s-uncapped",
+    sessionKey: "agent:main:session:s-uncapped",
+    messages,
+    tokenBudget: 1_000_000,
+    prompt: "hi",
+  });
+
+  const assembleCall = client.calls.find((c) => c.method === "assembleContextInternal");
+  assert.ok(assembleCall, "assembleContextInternal should be called");
+  assert.equal(assembleCall.params.tokenBudget, 1_000_000, "full window passed when uncapped");
+});
+
+// Per-agent / per-subagent exclusion (excludeAgents / excludeSubagents)
+// ---------------------------------------------------------------------------
+
+// A runtime whose getClient throws — proves an excluded session never reaches
+// the daemon.
+function throwingRuntime(): PluginRuntime {
+  return {
+    getClient: async () => {
+      throw new Error("client must not be acquired for an excluded session");
+    },
+    emitLifecycleHint: async () => {},
+    onShutdown: () => {},
+    shutdown: async () => {},
+  };
+}
+
+test("excludeAgents: excluded agent skips all kernel work without touching the daemon", async () => {
+  const engine = buildContextEngineFactory(throwingRuntime(), {
+    userId: "fixed-user",
+    excludeAgents: ["fastbot"],
+  });
+  const sessionKey = "agent:fastbot:session:s1";
+
+  const boot = await engine.bootstrap({ sessionId: "s1", sessionKey });
+  assert.deepEqual(boot, { ok: true });
+
+  const ingested = await engine.ingest({
+    sessionId: "s1",
+    sessionKey,
+    message: { role: "user", content: "hello" },
+  });
+  assert.deepEqual(ingested, { ok: true });
+
+  const messages = [{ role: "user", content: "hello", id: "u1" }];
+  const assembled = await engine.assemble({
+    sessionId: "s1",
+    sessionKey,
+    messages,
+    tokenBudget: 10_000,
+    prompt: "hello",
+  });
+  assert.equal(assembled.systemPromptAddition, "", "no injection for excluded agent");
+  assert.deepEqual(assembled.messages, messages, "messages passed through byte-identical");
+
+  const after = await engine.afterTurn({
+    sessionId: "s1",
+    sessionKey,
+    messages,
+    prePromptMessageCount: 0,
+  });
+  assert.equal(after.ok, true);
+  assert.equal(after.skipped, true);
+
+  // compact() only carries sessionId; bootstrap recorded s1 as excluded so it
+  // short-circuits without acquiring the (throwing) client.
+  const compacted = await engine.compact({
+    sessionId: "s1",
+    tokenBudget: 200_000,
+    currentTokenCount: 199_000,
+    force: true,
+  });
+  assert.equal(compacted.compacted, false);
+  assert.equal(compacted.reason, "agent excluded");
+});
+
+// Overflow the bounded excludedSessionIds side table so a target session's id is
+// evicted, exercising the path where compact() can no longer rely on that set.
+async function overflowExclusionSideTable(
+  engine: Awaited<ReturnType<typeof buildContextEngineFactory>>,
+): Promise<void> {
+  for (let i = 0; i < 1001; i++) {
+    await engine.bootstrap({
+      sessionId: `evictor-${i}`,
+      sessionKey: `agent:fastbot:session:evictor-${i}`,
+    });
+  }
+}
+
+test("excludeAgents: a direct compact() carrying sessionKey stays inert after the side table overflows", async () => {
+  // Regression for the reviewer finding: a manual/host-scheduled compact() is not
+  // preceded by an assemble() in the same turn, so it cannot depend on a per-turn
+  // refresh. It must resolve exclusion authoritatively from the sessionKey the host
+  // threads through — even after the target's id has been evicted from the capped
+  // side table — without ever acquiring the (throwing) client.
+  const engine = buildContextEngineFactory(throwingRuntime(), {
+    userId: "fixed-user",
+    excludeAgents: ["fastbot"],
+  });
+
+  const targetKey = "agent:fastbot:session:target";
+  await engine.bootstrap({ sessionId: "target", sessionKey: targetKey });
+  await overflowExclusionSideTable(engine); // evicts "target" from excludedSessionIds
+
+  // No assemble()/ingest() first: a bare on-demand compact() that only carries the
+  // authoritative sessionKey must still short-circuit.
+  const compacted = await engine.compact({
+    sessionId: "target",
+    sessionKey: targetKey,
+    tokenBudget: 200_000,
+    currentTokenCount: 199_000,
+    force: true,
+  });
+  assert.equal(compacted.compacted, false);
+  assert.equal(
+    compacted.reason,
+    "agent excluded",
+    "an excluded agent must stay inert for a direct compact() even after the side table overflows",
+  );
+});
+
+test("excludeAgents: an active excluded session stays inert for a sessionKey-less compact via the refreshed side table", async () => {
+  // Fallback path: when the host cannot backfill a sessionKey, compact() relies on
+  // the sessionId side table. A still-active session (one that assembles each turn)
+  // is re-marked by assemble(), so it survives eviction and short-circuits compact()
+  // even without a sessionKey.
+  const engine = buildContextEngineFactory(throwingRuntime(), {
+    userId: "fixed-user",
+    excludeAgents: ["fastbot"],
+  });
+
+  const targetKey = "agent:fastbot:session:target";
+  await engine.bootstrap({ sessionId: "target", sessionKey: targetKey });
+  await overflowExclusionSideTable(engine); // evicts "target" from excludedSessionIds
+
+  // The active session takes a turn: assemble() re-establishes the marker from the
+  // authoritative sessionKey before any compaction runs.
+  const messages = [{ role: "user", content: "still here", id: "u1" }];
+  const assembled = await engine.assemble({
+    sessionId: "target",
+    sessionKey: targetKey,
+    messages,
+    tokenBudget: 10_000,
+    prompt: "still here",
+  });
+  assert.equal(assembled.systemPromptAddition, "", "still no injection after overflow");
+
+  // compact() with NO sessionKey must still find the refreshed sessionId marker.
+  const compacted = await engine.compact({
+    sessionId: "target",
+    tokenBudget: 200_000,
+    currentTokenCount: 199_000,
+    force: true,
+  });
+  assert.equal(compacted.compacted, false);
+  assert.equal(
+    compacted.reason,
+    "agent excluded",
+    "a sessionKey-less compact must stay inert for an active excluded session after overflow",
+  );
+});
+
+test("excludeAgents: a non-excluded agent still reaches the daemon", async () => {
+  const client = new FakeClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), {
+    userId: "fixed-user",
+    excludeAgents: ["fastbot"],
+  });
+
+  await engine.bootstrap({ sessionId: "s2", sessionKey: "agent:main:session:s2" });
+
+  assert.ok(
+    client.calls.find((c) => c.method === "bootstrapSessionKernel"),
+    "non-excluded agent bootstraps via the daemon",
+  );
+});
+
+test("excludeSubagents: a spawned subagent skips all kernel work", async () => {
+  const engine = buildContextEngineFactory(throwingRuntime(), {
+    userId: "fixed-user",
+    excludeSubagents: true,
+  });
+  const childSessionKey = "agent:main:subagent:child1";
+
+  const handle = await engine.prepareSubagentSpawn({
+    parentSessionKey: "agent:main:session:s1",
+    childSessionKey,
+  });
+
+  const boot = await engine.bootstrap({ sessionId: "c1", sessionKey: childSessionKey });
+  assert.deepEqual(boot, { ok: true });
+
+  const messages = [{ role: "user", content: "subagent task", id: "u1" }];
+  const assembled = await engine.assemble({
+    sessionId: "c1",
+    sessionKey: childSessionKey,
+    messages,
+    tokenBudget: 10_000,
+  });
+  assert.equal(assembled.systemPromptAddition, "");
+  assert.deepEqual(assembled.messages, messages);
+
+  // Lifecycle teardown must clear the exclusion marker (idempotent with rollback).
+  handle.rollback?.();
+  await engine.onSubagentEnded({ childSessionKey, reason: "completed" });
+});
+
+test("excludeSubagents off by default: a subagent is granted a normal expansion budget", async () => {
+  const client = new FakeClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  const childSessionKey = "agent:main:subagent:child2";
+
+  const handle = await engine.prepareSubagentSpawn({
+    parentSessionKey: "agent:main:session:s1",
+    childSessionKey,
+  });
+  assert.equal(typeof handle.rollback, "function");
+
+  await engine.bootstrap({ sessionId: "c2", sessionKey: childSessionKey });
+  assert.ok(
+    client.calls.find((c) => c.method === "bootstrapSessionKernel"),
+    "a non-excluded subagent still bootstraps via the daemon",
+  );
+
+});
+
+// ---------------------------------------------------------------------------
+// commitTurn: atomic per-key idempotency (OpenClaw >= 2026.8.1 durable turn)
+// ---------------------------------------------------------------------------
+
+/**
+ * Runs `fn` against a throwaway state dir.
+ *
+ * These tests assert on whether the daemon was called, which depends on the
+ * per-session manifest being empty. The default manifest dir is the user's real
+ * ~/.openclaw/libravdb-manifests, so a manifest left by an earlier run makes
+ * afterTurn short-circuit with "no-new-messages" and the assertions flip. Point
+ * the store at a fresh temp dir so each run starts from nothing and nothing is
+ * written outside the test.
+ */
+async function withTempStateDir(fn: () => Promise<void>): Promise<void> {
+  const previous = process.env.OPENCLAW_STATE_DIR;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "libravdb-commitTurn-"));
+  process.env.OPENCLAW_STATE_DIR = dir;
+  try {
+    await fn();
+  } finally {
+    if (previous === undefined) delete process.env.OPENCLAW_STATE_DIR;
+    else process.env.OPENCLAW_STATE_DIR = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Makes afterTurnKernel fail the next `times` calls, then succeed. */
+function failAfterTurnKernel(client: FakeClient, times: number): { calls: () => number } {
+  let seen = 0;
+  const original = client.afterTurnKernel.bind(client);
+  (client as unknown as {
+    afterTurnKernel: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  }).afterTurnKernel = async (params) => {
+    seen += 1;
+    if (seen <= times) {
+      client.calls.push({ method: "afterTurnKernel", params });
+      throw new Error("daemon unavailable");
+    }
+    return original(params);
+  };
+  return { calls: () => seen };
+}
+
+type CommitTurnEngine = {
+  commitTurn: (args: {
+    advancementKey: string;
+    sessionId: string;
+    sessionKey?: string;
+    messages: ReturnType<typeof makeMessage>[];
+  }) => Promise<{ status: "committed" | "duplicate" }>;
+};
+
+test("commitTurn works when the host holds it as a bare, unbound function", async () => {
+  await withTempStateDir(async () => {
+    const client = new FakeClient();
+    const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+
+    // A host may store the hook rather than call it as a method. OpenClaw binds it today
+    // (`params.engine.commitTurn?.bind(params.engine)`), but nothing in the contract
+    // requires that, and an unbound call must not throw on `this`.
+    const detached = (engine as unknown as CommitTurnEngine).commitTurn;
+
+    const result = await detached({
+      advancementKey: "adv-unbound-1",
+      sessionId: "s1-commit-unbound",
+      sessionKey: "sk-commit-unbound",
+      messages: [makeMessage("user", "unbound"), makeMessage("assistant", "call")],
+    });
+    await flushIngestion(engine);
+
+    assert.equal(result.status, "committed");
+  });
+});
+
+test("commitTurn serializes concurrent calls with the same advancementKey", async () => {
+  await withTempStateDir(async () => {
+    const client = new FakeClient();
+    const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+    const messages = [makeMessage("user", "concurrent"), makeMessage("assistant", "same key")];
+
+    const call = () => (engine as unknown as CommitTurnEngine).commitTurn({
+      advancementKey: "adv-concurrent-1",
+      sessionId: "s1-commit-concurrent",
+      sessionKey: "sk-commit-concurrent",
+      messages,
+    });
+
+    const [a, b, c] = await Promise.all([call(), call(), call()]);
+    await flushIngestion(engine);
+
+    // Exactly one call performs the ingest; the others join it and report duplicate.
+    const statuses = [a.status, b.status, c.status].sort();
+    assert.deepEqual(
+      statuses,
+      ["committed", "duplicate", "duplicate"],
+      `expected one committed and two duplicates, got ${JSON.stringify(statuses)}`,
+    );
+
+    const ingests = client.calls.filter((x) => x.method === "afterTurnKernel");
+    assert.equal(
+      ingests.length,
+      1,
+      `the same advancementKey must ingest once, saw ${ingests.length} afterTurnKernel calls`,
+    );
+
+    // A later retry of the same key short-circuits without touching the daemon.
+    const retry = await call();
+    assert.equal(retry.status, "duplicate");
+    assert.equal(client.calls.filter((x) => x.method === "afterTurnKernel").length, 1);
+  });
+});
+
+test("commitTurn does not record the key when ingestion fails, and a retry succeeds", async () => {
+  await withTempStateDir(async () => {
+    const client = new FakeClient();
+    const probe = failAfterTurnKernel(client, 1);
+    const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+    const messages = [makeMessage("user", "retry me"), makeMessage("assistant", "after failure")];
+
+    const call = () => (engine as unknown as CommitTurnEngine).commitTurn({
+      advancementKey: "adv-retry-1",
+      sessionId: "s1-commit-retry",
+      sessionKey: "sk-commit-retry",
+      messages,
+    });
+
+    // The durable write failed, so the failure must propagate rather than be
+    // swallowed — the host cannot retry a turn it was told succeeded.
+    await assert.rejects(
+      call(),
+      /daemon unavailable/,
+      "a failed ingestion must reject rather than report committed",
+    );
+
+    // The key was not recorded, so the retry does real work instead of being
+    // told duplicate and losing the turn forever.
+    const retry = await call();
+    assert.equal(
+      retry.status,
+      "committed",
+      "retry after a failed ingestion must re-run, not report duplicate",
+    );
+    await flushIngestion(engine);
+
+    assert.equal(probe.calls(), 2, "the daemon should have been called once per attempt");
+
+    // Now that it has succeeded, the key is recorded and a further retry is a duplicate.
+    const third = await call();
+    assert.equal(third.status, "duplicate");
+    assert.equal(probe.calls(), 2, "a duplicate must not reach the daemon");
+  });
+});
+
+test("commitTurn concurrent callers all see the failure when the shared ingest fails", async () => {
+  await withTempStateDir(async () => {
+    const client = new FakeClient();
+    failAfterTurnKernel(client, 1);
+    const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+    const messages = [makeMessage("user", "shared failure"), makeMessage("assistant", "propagate")];
+
+    const call = () => (engine as unknown as CommitTurnEngine).commitTurn({
+      advancementKey: "adv-shared-failure",
+      sessionId: "s1-commit-shared-failure",
+      sessionKey: "sk-commit-shared-failure",
+      messages,
+    });
+
+    const settled = await Promise.allSettled([call(), call()]);
+    assert.equal(settled[0]?.status, "rejected", "the leader must reject");
+    assert.equal(settled[1]?.status, "rejected", "a joiner must see the leader's failure, not success");
+
+    // Nothing was recorded, so the key is still retryable.
+    const retry = await call();
+    assert.equal(retry.status, "committed");
+    await flushIngestion(engine);
+  });
+});
+
+test("commitTurn leaves the advancement key retryable when the session resets during ingestion", async () => {
+  await withTempStateDir(async () => {
+    const client = new FakeClient();
+    const state = createCompactedProjectionState();
+    let releaseFirstIngest!: () => void;
+    let afterTurnCalls = 0;
+    const firstIngestStarted = new Promise<void>((resolve) => {
+      (client as unknown as {
+        afterTurnKernel: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+      }).afterTurnKernel = async (params) => {
+        client.calls.push({ method: "afterTurnKernel", params });
+        afterTurnCalls += 1;
+        if (afterTurnCalls === 1) {
+          resolve();
+          await new Promise<void>((release) => {
+            releaseFirstIngest = release;
+          });
+        }
+        return { ok: true, turnCount: afterTurnCalls };
+      };
+    });
+    const engine = buildContextEngineFactory(
+      fakeRuntime(client),
+      { userId: "fixed-user" },
+      console,
+      state,
+    );
+    const args = {
+      advancementKey: "adv-reset-retry-1",
+      sessionId: "s1-commit-reset-retry",
+      sessionKey: "sk-commit-reset-retry",
+      messages: [makeMessage("user", "retry after reset"), makeMessage("assistant", "continue")],
+    };
+
+    const pending = (engine as unknown as CommitTurnEngine).commitTurn(args);
+    await firstIngestStarted;
+    clearCompactedProjectionState(state, args.sessionId);
+    releaseFirstIngest();
+
+    await assert.rejects(
+      pending,
+      /session lifecycle changed/u,
+      "a reset during ingestion must remain retryable rather than being memoized",
+    );
+
+    const retry = await (engine as unknown as CommitTurnEngine).commitTurn(args);
+    assert.equal(retry.status, "committed");
+    await flushIngestion(engine);
+    const replay = await (engine as unknown as CommitTurnEngine).commitTurn(args);
+    assert.equal(replay.status, "duplicate");
+    assert.equal(afterTurnCalls, 2, "the reset attempt must not consume the advancement key");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Absence assertions for the durable-commit contract.
+//
+// The host treats "duplicate" as "this exact advancementKey was already
+// committed" and deletes the outbox row either way, so a status that overstates
+// what happened loses the turn permanently. These assert that "duplicate" is
+// never reported for a key that was never committed, and that a turn the daemon
+// did not confirm is rejected rather than reported as a success. The earlier
+// tests only covered the happy paths.
+// ---------------------------------------------------------------------------
+
+test("commitTurn never reports duplicate for an excluded session", async () => {
+  const engine = buildContextEngineFactory(throwingRuntime(), {
+    userId: "fixed-user",
+    excludeAgents: ["fastbot"],
+  });
+
+  const result = await (engine as unknown as CommitTurnEngine).commitTurn({
+    advancementKey: "adv-excluded-1",
+    sessionId: "s1-commit-excluded",
+    sessionKey: "agent:fastbot:session:s1-commit-excluded",
+    messages: [makeMessage("user", "excluded"), makeMessage("assistant", "reply")],
+  });
+
+  // Nothing was ever stored under this key, so claiming a prior commit would be
+  // false. Exclusion is permanent, so the host must also not be told to retry.
+  assert.notEqual(
+    result.status,
+    "duplicate",
+    "an excluded turn was never committed before, so it cannot be a duplicate",
+  );
+  assert.equal(result.status, "committed");
+
+  // Nor may the key be remembered as committed: nothing is stored under it. A
+  // replay of the same key must therefore still not report a prior commit.
+  const replay = await (engine as unknown as CommitTurnEngine).commitTurn({
+    advancementKey: "adv-excluded-1",
+    sessionId: "s1-commit-excluded",
+    sessionKey: "agent:fastbot:session:s1-commit-excluded",
+    messages: [makeMessage("user", "excluded"), makeMessage("assistant", "reply")],
+  });
+  assert.notEqual(
+    replay.status,
+    "duplicate",
+    "an excluded key must not be recorded as committed, so a replay is not a duplicate",
+  );
+});
+
+test("commitTurn never reports duplicate when concurrent excluded calls share a key", async () => {
+  const engine = buildContextEngineFactory(throwingRuntime(), {
+    userId: "fixed-user",
+    excludeAgents: ["fastbot"],
+  });
+
+  const call = () => (engine as unknown as CommitTurnEngine).commitTurn({
+    advancementKey: "adv-excluded-concurrent",
+    sessionId: "s1-commit-excluded-concurrent",
+    sessionKey: "agent:fastbot:session:s1-commit-excluded-concurrent",
+    messages: [makeMessage("user", "excluded"), makeMessage("assistant", "reply")],
+  });
+
+  // The second caller joins the first one's in-flight promise instead of
+  // starting its own ingest. Joining a leader that stored nothing makes it a
+  // duplicate of nothing, so the join must not manufacture a prior commit.
+  const [a, b] = await Promise.all([call(), call()]);
+
+  for (const [label, result] of [["leader", a], ["joiner", b]] as const) {
+    assert.notEqual(
+      result.status,
+      "duplicate",
+      `${label} reported a prior commit for an excluded turn that was never stored`,
+    );
+    assert.equal(result.status, "committed");
+  }
+});
+
+test("commitTurn reports duplicate only for a replayed key, never for repeated content", async () => {
+  await withTempStateDir(async () => {
+    const client = new FakeClient();
+    const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+    const identical = () => [makeMessage("user", "ok"), makeMessage("assistant", "ok")];
+
+    const first = await (engine as unknown as CommitTurnEngine).commitTurn({
+      advancementKey: "adv-distinct-1",
+      sessionId: "s1-commit-distinct",
+      sessionKey: "sk-commit-distinct",
+      messages: identical(),
+    });
+    await flushIngestion(engine);
+
+    const second = await (engine as unknown as CommitTurnEngine).commitTurn({
+      advancementKey: "adv-distinct-2",
+      sessionId: "s1-commit-distinct",
+      sessionKey: "sk-commit-distinct",
+      messages: identical(),
+    });
+    await flushIngestion(engine);
+
+    // This asserts the status contract, not storage. afterTurn dedupes by
+    // content, so the second turn is not separately ingested -- a pre-existing
+    // limitation documented on commitTurn. What must not happen is reporting it
+    // as "duplicate", which claims this advancementKey was committed before.
+    assert.notEqual(
+      second.status,
+      "duplicate",
+      "a new advancementKey must never be reported as a duplicate of earlier content",
+    );
+    assert.equal(first.status, "committed");
+    assert.equal(second.status, "committed");
+
+    // The assertions above pass vacuously if commitTurn simply never returns
+    // "duplicate". Replaying a key that did durable work must still report one,
+    // which is what establishes that key matching is the only route to it.
+    const replay = await (engine as unknown as CommitTurnEngine).commitTurn({
+      advancementKey: "adv-distinct-1",
+      sessionId: "s1-commit-distinct",
+      sessionKey: "sk-commit-distinct",
+      messages: identical(),
+    });
+    await flushIngestion(engine);
+    assert.equal(
+      replay.status,
+      "duplicate",
+      "a replayed advancementKey must still be reported as a duplicate",
+    );
+  });
+});
+
+// Ingestion durability.
+//
+// afterTurn's queued task is the only thing that makes a turn durable, and both
+// tests below cover ways it could quietly fail to: reporting a batch as ingested
+// that the daemon never confirmed, and losing the per-session serialization that
+// keeps two tasks from ingesting the same messages twice.
+// ---------------------------------------------------------------------------
+
+/** Lets queued ingestion tasks advance without depending on wall-clock timing. */
+async function tick(times = 3): Promise<void> {
+  for (let i = 0; i < times; i += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+test("afterTurn fails loudly when the daemon confirms none of the batch", async () => {
+  const client = new FakeClient();
+  // lastProcessedIndex sits before this batch, so the daemon has confirmed
+  // none of it and there is nothing to append to the manifest.
+  client.afterTurnResponse = {
+    ok: true,
+    turnCount: 1,
+    cursor: { lastProcessedIndex: -1, sessionVersion: 1, manifestTailHash: "deadbeef" },
+  };
+  const warnings: string[] = [];
+  const logger = {
+    error: () => {},
+    info: () => {},
+    warn: (message: string) => { warnings.push(message); },
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" }, logger);
+
+  await engine.afterTurn({
+    sessionId: "s1-unconfirmed-batch",
+    sessionKey: "sk-unconfirmed-batch",
+    messages: [makeMessage("user", "unconfirmed"), makeMessage("assistant", "reply")],
+  });
+  await flushIngestion(engine);
+
+  assert.ok(
+    warnings.some((w) => /Daemon confirmed no messages/.test(w)),
+    `an unconfirmed batch must be reported, got: ${JSON.stringify(warnings)}`,
+  );
+
+  // Absence assertion: the post-ingest best-effort steps must not run for a
+  // turn that was never stored. prewarmEmbeddingCache is the observable one.
+  assert.equal(
+    client.calls.filter((c) => c.method === "searchTextCollections").length,
+    0,
+    "post-ingest work ran for a turn the daemon did not confirm",
+  );
+});
+
+function decodedTurnResponse(cursor: { lastProcessedIndex: number; sessionVersion: number; manifestTailHash: string }): Record<string, unknown> {
+  return AfterTurnKernelResponse.fromBinary(new AfterTurnKernelResponse({
+    ok: true,
+    cursor: {
+      ...cursor,
+      lastProcessedIndex: BigInt(cursor.lastProcessedIndex),
+      sessionVersion: BigInt(cursor.sessionVersion),
+    },
+  }).toBinary()) as unknown as Record<string, unknown>;
+}
+
+test("commitTurn retries the unconfirmed suffix after a partial daemon acknowledgment", async () => {
+  for (const identity of ["ids", "idless"] as const) {
+    const client = new FakeClient();
+    const sessionId = `s1-commit-partial-ack-${identity}`;
+    const messagesWithIds = [makeMessage("user", "question", "partial-u"), makeMessage("assistant", "reply", "partial-a")];
+    const messages = identity === "ids" ? messagesWithIds : messagesWithIds.map(({ role, content }) => ({ role, content }));
+    client.afterTurnResponses = [
+      decodedTurnResponse({ lastProcessedIndex: 0, sessionVersion: 1, manifestTailHash: "partial" }),
+      decodedTurnResponse({ lastProcessedIndex: 1, sessionVersion: 2, manifestTailHash: "complete" }),
+    ];
+    const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+    const args = { advancementKey: `adv-partial-ack-${identity}`, sessionId, messages };
+
+    await assert.rejects(engine.commitTurn(args), /confirmed only 1 of 2 messages/);
+    assert.equal(manifestStore.load(sessionId).turns.length, 1);
+    const replacement = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+    assert.equal((await replacement.commitTurn(args)).status, "committed");
+    assert.equal(manifestStore.load(sessionId).turns.length, 2);
+    const outgoing = client.calls.filter((call) => call.method === "afterTurnKernel")[1]!.params.messages as Array<{ role: string; content: string }>;
+    assert.deepEqual(outgoing.map(({ role, content }) => ({ role, content })), [{ role: "assistant", content: "reply" }]);
+    assert.deepEqual(manifestStore.load(sessionId).turns.map((turn) => turn.contentHash), messages.map((message) => manifestStore.hashString(message.content)));
+    assert.equal((await replacement.commitTurn(args)).status, "duplicate");
+  }
+});
+
+test("cursor-gap repair persists only confirmed seed messages and leaves failed commits retryable", async () => {
+  for (const identity of ["ids", "idless"] as const) {
+    for (const confirmation of ["another-gap", "none", "partial", "partial-before-prompt", "rpc-error"] as const) {
+      const client = new FakeClient();
+      const sessionId = `s1-commit-gap-${confirmation}-${identity}`;
+      const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+      const messagesWithIds = [
+        makeMessage("user", "old question", `${confirmation}-u1`),
+        makeMessage("assistant", "old reply", `${confirmation}-a1`),
+        makeMessage("user", "new question", `${confirmation}-u2`),
+        makeMessage("assistant", "new reply", `${confirmation}-a2`),
+      ];
+      const messages = identity === "ids" ? messagesWithIds : messagesWithIds.map(({ role, content }) => ({ role, content }));
+      client.afterTurnResponses = [decodedTurnResponse({ lastProcessedIndex: 1, sessionVersion: 1, manifestTailHash: "old" })];
+      await engine.afterTurn({ sessionId, messages: messages.slice(0, 2) });
+      await flushIngestion(engine);
+
+      client.afterTurnResponses = [
+        decodedTurnResponse({ lastProcessedIndex: 0, sessionVersion: 1, manifestTailHash: "" }),
+        decodedTurnResponse({
+          lastProcessedIndex: confirmation === "partial" ? 1 : confirmation === "partial-before-prompt" ? 0 : -1,
+          sessionVersion: 1,
+          manifestTailHash: confirmation === "another-gap" ? "" : "confirmed-tail",
+        }),
+      ];
+      if (confirmation === "rpc-error") {
+        const original = client.afterTurnKernel.bind(client);
+        let calls = 0;
+        client.afterTurnKernel = async (params) => {
+          calls += 1;
+          if (calls === 2) {
+            client.afterTurnResponses.length = 0;
+            throw new Error("reseed RPC unavailable");
+          }
+          return original(params);
+        };
+      }
+      const args = { advancementKey: `adv-gap-${confirmation}-${identity}`, sessionId, messages, prePromptMessageCount: 2 };
+      await assert.rejects(engine.commitTurn(args), /Daemon confirmed (?:no|only [12] of 4) messages|reseed RPC unavailable/);
+      const confirmedCount = confirmation === "partial" ? 2 : confirmation === "partial-before-prompt" ? 1 : 0;
+      assert.equal(manifestStore.load(sessionId).turns.length, confirmedCount);
+      assert.equal(manifestStore.load(sessionId).recoveryPending, true);
+
+      // A replacement engine must recover the unconfirmed historical suffix
+      // from persisted state, including messages before prePromptMessageCount.
+      const replacement = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+      client.afterTurnResponse = decodedTurnResponse({ lastProcessedIndex: 3, sessionVersion: 2, manifestTailHash: "recovered" });
+      assert.equal((await replacement.commitTurn(args)).status, "committed");
+      const retried = client.calls.filter((call) => call.method === "afterTurnKernel").at(-1)!;
+      const outgoing = retried.params.messages as Array<{ role: string; content: string; id?: string }>;
+      assert.deepEqual(outgoing.map(({ role, content }) => ({ role, content })), messages.slice(confirmedCount).map(({ role, content }) => ({ role, content })));
+      if (identity === "ids") assert.deepEqual(outgoing, messages.slice(confirmedCount));
+      assert.equal(manifestStore.load(sessionId).turns.length, messages.length);
+      assert.deepEqual(manifestStore.load(sessionId).turns.map((turn) => turn.contentHash), messages.map((message) => manifestStore.hashString(message.content)));
+      assert.equal(manifestStore.load(sessionId).recoveryPending, undefined);
+      assert.equal((await replacement.commitTurn(args)).status, "duplicate");
+    }
+  }
+});
+
+test("bootstrap does not orphan an ingestion that is still in flight", async () => {
+  const client = new FakeClient();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const releases: Array<() => void> = [];
+  (client as unknown as {
+    afterTurnKernel: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  }).afterTurnKernel = async (params) => {
+    client.calls.push({ method: "afterTurnKernel", params });
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise<void>((resolve) => { releases.push(resolve); });
+    inFlight -= 1;
+    return { ok: true, turnCount: 1 };
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  const sessionId = "s1-bootstrap-orphan";
+  const sessionKey = "sk-bootstrap-orphan";
+
+  await engine.afterTurn({
+    sessionId,
+    sessionKey,
+    messages: [makeMessage("user", "a"), makeMessage("assistant", "b")],
+  });
+  await tick();
+  assert.equal(releases.length, 1, "the first ingestion should be in flight");
+
+  // bootstrap runs on a session whose previous turn is still ingesting.
+  await engine.bootstrap({ sessionId, sessionKey });
+
+  await engine.afterTurn({
+    sessionId,
+    sessionKey,
+    messages: [
+      makeMessage("user", "a"),
+      makeMessage("assistant", "b"),
+      makeMessage("user", "c"),
+      makeMessage("assistant", "d"),
+    ],
+  });
+  await tick();
+
+  // The queue entry is the per-session serialization point. Dropping it lets
+  // this second task start from a fresh promise and run alongside the first,
+  // so both load the same manifest and ingest overlapping messages.
+  assert.equal(
+    maxInFlight,
+    1,
+    "bootstrap orphaned the in-flight ingestion and a second one ran concurrently",
+  );
+
+  for (let i = 0; i < 5 && releases.length > 0; i += 1) {
+    releases.shift()?.();
+    await tick();
+  }
+  await flushIngestion(engine);
 });

@@ -1,6 +1,6 @@
 {
   "name": "@xdarkicex/openclaw-memory-libravdb",
-  "version": "1.8.10",
+  "version": "1.11.1",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -20,7 +20,6 @@
     "README.md",
     "HOOK.md",
     "index.js",
-    "cli-metadata.js",
     "openclaw.plugin.json",
     "package.json",
     "docs/",
@@ -31,8 +30,7 @@
   },
   "openclaw": {
     "extensions": [
-      "./dist/index.js",
-      "./dist/cli-metadata.js"
+      "./dist/index.js"
     ],
     "compat": {
       "pluginApi": ">=2026.3.22",
@@ -65,13 +63,13 @@
     "build:daemon": "bash scripts/build-daemon.sh"
   },
   "devDependencies": {
-    "@bufbuild/protobuf": "1.7.2",
+    "@bufbuild/protobuf": "1.10.1",
     "@grpc/grpc-js": "^1.14.3",
     "@grpc/proto-loader": "^0.8.0",
     "@openclaw/plugin-inspector": "0.3.7",
     "@types/node": "^20.11.0",
     "esbuild": "^0.27.0",
-    "openclaw": "2026.4.23",
+    "openclaw": "2026.8.2",
     "typescript": "^6.0.3"
   },
   "peerDependencies": {
@@ -80,11 +78,6 @@
   "dependencies": {
     "@connectrpc/connect": "^1.7.0",
     "@connectrpc/connect-node": "^1.7.0",
-    "@xdarkicex/libravdb-contracts": "^2.0.20"
-  },
-  "pnpm": {
-    "overrides": {
-      "undici": "8.3.0"
-    }
+    "@xdarkicex/libravdb-contracts": "^2.0.27"
   }
 }

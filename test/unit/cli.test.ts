@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fsp from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { registerMemoryCli } from "../../src/cli.js";
 import { registerMemoryCliMetadata } from "../../src/cli-descriptors.js";
@@ -101,10 +104,49 @@ function buildMemoryCommand(runtime: PluginRuntime, cfg: PluginConfig = {}): Fak
   const program = new FakeCommand("openclaw");
   cli.builder({ program });
 
-  const memory = program.commands.find((command) => command.name() === "memory");
+  const memory = program.commands.find((command) => command.name() === "libravdb");
   assert.ok(memory);
+  // The point of the rename: this plugin must not claim the root that OpenClaw core owns.
+  assert.equal(
+    program.commands.find((command) => command.name() === "memory"),
+    undefined,
+    "plugin must not register a root named 'memory' — core owns it",
+  );
   return memory;
 }
+
+test("dream-promote reports daemon admission rejection as a CLI failure", async t => {
+  const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+  const previousExitCode = process.exitCode;
+  const tempRoot = await fsp.mkdtemp(join(tmpdir(), "libravdb-dream-cli-"));
+  process.env.OPENCLAW_STATE_DIR = tempRoot;
+  process.exitCode = undefined;
+  t.after(async () => {
+    process.exitCode = previousExitCode;
+    if (previousStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR;
+    else process.env.OPENCLAW_STATE_DIR = previousStateDir;
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+  const diaryPath = join(tempRoot, "DREAMS.md");
+  await fsp.writeFile(diaryPath, "## Deep Sleep\n- Keep this {score=0.9 recall=3 unique=2}");
+  const logs: string[] = [];
+  const errors: string[] = [];
+  t.mock.method(console, "log", (message: unknown) => logs.push(String(message)));
+  t.mock.method(console, "error", (message: unknown) => errors.push(String(message)));
+  let stopped = false;
+  const command = buildMemoryCommand({
+    async getClient() { return { async promoteDreamEntries() {
+      return { promoted: 0, rejected: 0, feedback: { nodesAccepted: 0, nodesRejected: 1 } };
+    } } as never; },
+    async shutdown() { stopped = true; }, onShutdown() {}, async emitLifecycleHint() {},
+  }).commands.find(command => command.name() === "dream-promote");
+  assert.ok(command?.handler);
+  await command.handler({ userId: "tester", dreamFile: diaryPath });
+  assert.equal(process.exitCode, 1);
+  assert.match(errors.join("\n"), /Dream promotion rejected.*nodesRejected=1/);
+  assert.deepEqual(logs, []);
+  assert.equal(stopped, true);
+});
 
 test("CLI metadata registers the memory descriptor only when LibraVDB owns the memory slot", () => {
   const registered: RegisteredCli[] = [];
@@ -120,7 +162,7 @@ test("CLI metadata registers the memory descriptor only when LibraVDB owns the m
   assert.equal(registered.length, 1);
   assert.deepEqual(registered[0]?.opts?.descriptors, [
     {
-      name: "memory",
+      name: "libravdb",
       description: "Manage LibraVDB memory",
       hasSubcommands: true,
     },
@@ -152,7 +194,7 @@ test("full CLI registration exposes standard memory commands and LibraVDB operat
   const program = new FakeCommand("openclaw");
   cli.builder({ program });
 
-  const memory = program.commands.find((command) => command.name() === "memory");
+  const memory = program.commands.find((command) => command.name() === "libravdb");
   assert.ok(memory);
   assert.deepEqual(
     memory.commands.map((command) => command.name()),
@@ -192,7 +234,7 @@ test("flush command sends explicit user ids through the userId RPC field", async
       return {
         async flushNamespace(params: Record<string, unknown>) {
           rpcCalls.push({ method: "flushNamespace", params });
-          return {};
+          return { ok: true };
         },
       } as never;
     },
@@ -254,6 +296,40 @@ test("export command keeps user ids separate from derived namespaces", async () 
   ]);
 });
 
+test("flush command reports a daemon rejection without claiming deletion succeeded", async () => {
+  let shutdownCalls = 0;
+  const memory = buildMemoryCommand({
+    async getClient() {
+      return { async flushNamespace() { return { ok: false }; } } as never;
+    },
+    async emitLifecycleHint() {},
+    onShutdown() {},
+    async shutdown() { shutdownCalls++; },
+  });
+  const flush = memory.commands.find((command) => command.name() === "flush");
+  const originalLog = console.log;
+  const originalError = console.error;
+  const originalExitCode = process.exitCode;
+  const logs: string[] = [];
+  const errors: string[] = [];
+  console.log = ((message: unknown) => logs.push(String(message))) as typeof console.log;
+  console.error = ((message: unknown) => errors.push(String(message))) as typeof console.error;
+  process.exitCode = 0;
+
+  try {
+    await flush!.handler!({ userId: "alice", yes: true });
+
+    assert.equal(process.exitCode, 1);
+    assert.equal(logs.some((message) => message.includes("Deleted durable")), false);
+    assert.ok(errors.some((message) => message.includes("flush failed")));
+    assert.equal(shutdownCalls, 1);
+  } finally {
+    console.log = originalLog;
+    console.error = originalError;
+    process.exitCode = originalExitCode;
+  }
+});
+
 test("status command shuts the plugin runtime down after printing status", async () => {
   let registered: RegisteredCli | null = null;
   let shutdownCalls = 0;
@@ -297,7 +373,7 @@ test("status command shuts the plugin runtime down after printing status", async
   const program = new FakeCommand("openclaw");
   cli.builder({ program });
 
-  const memory = program.commands.find((command) => command.name() === "memory");
+  const memory = program.commands.find((command) => command.name() === "libravdb");
   assert.ok(memory);
   const status = memory.commands.find((command) => command.name() === "status");
   assert.ok(status?.handler);
@@ -351,7 +427,7 @@ test("status --index requires --force before rebuilding", async () => {
   const program = new FakeCommand("openclaw");
   cli.builder({ program });
 
-  const memory = program.commands.find((command) => command.name() === "memory");
+  const memory = program.commands.find((command) => command.name() === "libravdb");
   const status = memory?.commands.find((command) => command.name() === "status");
   assert.ok(status?.handler);
 
@@ -423,7 +499,7 @@ test("status --index --force rebuilds before printing status", async () => {
   const program = new FakeCommand("openclaw");
   cli.builder({ program });
 
-  const memory = program.commands.find((command) => command.name() === "memory");
+  const memory = program.commands.find((command) => command.name() === "libravdb");
   const status = memory?.commands.find((command) => command.name() === "status");
   assert.ok(status?.handler);
 
@@ -501,7 +577,7 @@ test("search command applies the status gate threshold by default", async () => 
   const program = new FakeCommand("openclaw");
   cli.builder({ program });
 
-  const memory = program.commands.find((command) => command.name() === "memory");
+  const memory = program.commands.find((command) => command.name() === "libravdb");
   const search = memory?.commands.find((command) => command.name() === "search");
   assert.ok(search?.handler);
 
@@ -567,7 +643,7 @@ test("search command honors an explicit min-score below the default threshold", 
   const program = new FakeCommand("openclaw");
   cli.builder({ program });
 
-  const memory = program.commands.find((command) => command.name() === "memory");
+  const memory = program.commands.find((command) => command.name() === "libravdb");
   const search = memory?.commands.find((command) => command.name() === "search");
   assert.ok(search?.handler);
 
@@ -625,7 +701,7 @@ test("status --deep probes authored collection search health", async () => {
   const program = new FakeCommand("openclaw");
   cli.builder({ program });
 
-  const memory = program.commands.find((command) => command.name() === "memory");
+  const memory = program.commands.find((command) => command.name() === "libravdb");
   const status = memory?.commands.find((command) => command.name() === "status");
   assert.ok(status?.handler);
 
@@ -691,7 +767,7 @@ test("status --deep reports invalid user collection without probing it", async (
   const program = new FakeCommand("openclaw");
   cli.builder({ program });
 
-  const memory = program.commands.find((command) => command.name() === "memory");
+  const memory = program.commands.find((command) => command.name() === "libravdb");
   const status = memory?.commands.find((command) => command.name() === "status");
   assert.ok(status?.handler);
 
@@ -760,7 +836,7 @@ test("status --deep includes authored probe rows in table output", async () => {
   const program = new FakeCommand("openclaw");
   cli.builder({ program });
 
-  const memory = program.commands.find((command) => command.name() === "memory");
+  const memory = program.commands.find((command) => command.name() === "libravdb");
   const status = memory?.commands.find((command) => command.name() === "status");
   assert.ok(status?.handler);
 
@@ -831,7 +907,7 @@ test("index command uses an extended timeout for rebuild_index", async () => {
   const program = new FakeCommand("openclaw");
   cli.builder({ program });
 
-  const memory = program.commands.find((command) => command.name() === "memory");
+  const memory = program.commands.find((command) => command.name() === "libravdb");
   const index = memory?.commands.find((command) => command.name() === "index");
   assert.ok(index?.handler);
 
@@ -864,7 +940,7 @@ test("non-full CLI registration exposes command structure without action handler
   const program = new FakeCommand("openclaw");
   cli.builder({ program });
 
-  const memory = program.commands.find((command) => command.name() === "memory");
+  const memory = program.commands.find((command) => command.name() === "libravdb");
   assert.ok(memory);
   assert.deepEqual(
     memory.commands.map((command) => command.name()),
@@ -913,7 +989,7 @@ test("discovery registration exposes runtime-backed memory commands for lazy CLI
   const program = new FakeCommand("openclaw");
   cli.builder({ program });
 
-  const memory = program.commands.find((command) => command.name() === "memory");
+  const memory = program.commands.find((command) => command.name() === "libravdb");
   assert.ok(memory);
 
   const status = memory.commands.find((command) => command.name() === "status");
