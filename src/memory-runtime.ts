@@ -1,6 +1,6 @@
 import type { ClientGetter, ClientScope } from "./plugin-runtime.js";
 import { createAgentExclusionGuard } from "./agent-exclusion.js";
-import type { LibravDBClient } from "./libravdb-client.js";
+import type { LibravDBClient, QueryOptions } from "./libravdb-client.js";
 import { resolveDurableNamespace, resolveUserCollection } from "./memory-scopes.js";
 import { resolveIdentity } from "./identity.js";
 import { isDreamPrompt, detectDreamQuerySignal, resolveDreamCollection } from "./dream-routing.js";
@@ -85,6 +85,21 @@ function createMemorySearchManager(
   }
 
   return {
+    async queryMemory(query: string, scope: ClientScope, zone?: string, options: QueryOptions = {}, corpus: "all" | "memory" | "sessions" = "all") {
+      const userId = resolveDurableNamespace({
+        userId: getResolvedUserId(scope.sessionKey),
+        sessionKey: scope.sessionKey,
+        agentId: scope.agentId ?? defaults.agentId,
+        fallback: scope.sessionId ? "session:" + scope.sessionId : undefined,
+      });
+      let collections = resolveSearchCollections(cfg, userId, scope.sessionId, corpus);
+      const personalCount = options.operation === "count" || /^how many projects did i lead\??$/i.test(query.trim());
+      if ((options.history || personalCount) && corpus !== "sessions") {
+        collections = collections.filter(name => name === resolveUserCollection(userId));
+      }
+      const client = await getClient(scope);
+      return client.queryMemory(query, collections, zone, options);
+    },
     async search(queryOrParams: string | MemorySearchParams = {}, opts: MemorySearchParams = {}) {
       const stringCall = typeof queryOrParams === "string";
       const params = stringCall

@@ -72,8 +72,15 @@ test("resolveClientEndpoint returns env var when endpoint is undefined or auto",
   }
 });
 
-test("resolveClientEndpoint returns a unix socket path by default on darwin", () => {
-  assert.ok(resolveClientEndpoint().startsWith("unix:"));
+test("resolveClientEndpoint uses the platform default without an override", () => {
+  const previous = process.env.LIBRAVDB_GRPC_ENDPOINT;
+  delete process.env.LIBRAVDB_GRPC_ENDPOINT;
+  try {
+    if (process.platform === "win32") assert.equal(resolveClientEndpoint(), "tcp:127.0.0.1:37421");
+    else assert.ok(resolveClientEndpoint().startsWith("unix:"));
+  } finally {
+    if (previous !== undefined) process.env.LIBRAVDB_GRPC_ENDPOINT = previous;
+  }
 });
 
 test("loadSecretFromEnv trims direct secrets", () => {
