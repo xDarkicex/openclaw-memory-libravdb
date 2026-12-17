@@ -2,7 +2,7 @@
   "id": "libravdb-memory",
   "name": "LibraVDB Memory",
   "description": "Cognitive memory engine — causal graph reasoning, predictive context, identity tracking, and hybrid vector recall with back-door adjustment scoring",
-  "version": "1.10.25",
+  "version": "1.11.1",
   "kind": [
     "memory",
     "context-engine"
@@ -272,12 +272,13 @@
       "embeddingBackend": {
         "type": "string",
         "enum": [
+          "gguf",
           "bundled",
           "onnx-local",
           "custom-local",
           "remote"
         ],
-        "description": "Embedder backend: bundled (built-in ONNX), onnx-local (local ONNX model), custom-local (custom ONNX), remote (HTTP API)"
+        "description": "Embedder backend: gguf (llama.cpp), bundled (built-in ONNX), onnx-local (local ONNX model), custom-local (custom ONNX), remote (HTTP API). Configure the actual backend separately in the daemon YAML or service environment."
       },
       "embeddingProfile": {
         "type": "string",
