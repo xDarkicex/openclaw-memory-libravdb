@@ -1,4 +1,4 @@
-import { discussionTime } from "./discussion-time.js";
+import { discussionTime, discussionPair } from "./discussion-time.js";
 import { parseQueryOptions, querySchema } from "./query-options.js";
 import type { ClientGetter } from "./plugin-runtime.js";
 import { formatError } from "./format-error.js";
@@ -214,6 +214,12 @@ export function createLibraVdbMemoryTools(
             }
             const corpus = memoryOnly ? "memory" : requested;
             const options = parseQueryOptions(params);
+            const topics = discussionPair(query);
+            if (topics?.length === 1 && !options.operands) {
+              return jsonToolResult({status:"STATUS_INSUFFICIENT_EVIDENCE", missing:["right"],
+                retryable:true, hint:"Keep BOTH topics in one call. Use operation=order, corpus=all and the full original question: Which came first, our discussion of X or Y?"});
+            }
+            if (topics?.length === 2 && options.operation === "when" && !options.operands) options.operation = "order";
             const key = JSON.stringify([managerCacheKey(ctx), ctx.sessionId, query, params.zone, corpus, options],
               (_, value) => typeof value === "bigint" ? value.toString() : value);
             let pending = pendingQueries.get(key);
