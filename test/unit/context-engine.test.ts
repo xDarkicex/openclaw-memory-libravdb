@@ -400,7 +400,7 @@ test("an explicit positive compactThreshold overrides zero compactSessionTokenBu
 
 test("zero compactSessionTokenBudget preserves explicit host and manual compaction", async () => {
   const client = new FakeClient();
-  client.compactResponse = { didCompact: true, tokensAfter: 20 };
+  client.compactResponse = { didCompact: true, tokensAfter: 10 };
   const engine = buildContextEngineFactory(fakeRuntime(client), {
     userId: "fixed-user",
     compactSessionTokenBudget: 0,
@@ -4923,4 +4923,77 @@ test("bootstrap does not orphan an ingestion that is still in flight", async () 
   await flushIngestion(engine);
   assert.equal(calls, 2);
   assert.equal(maxInFlight, 1);
+});
+
+test("late assembly cannot overwrite a newer projection", async () => {
+  const client = new FakeClient();
+  const state = createCompactedProjectionState();
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "u" }, console, state);
+  const args = { sessionId: "ordered", tokenBudget: 10000, messages: [makeMessage("user", "hello")] };
+  const response = (text: string) => ({
+    messages: [], estimatedTokens: 40,
+    systemPromptAddition: "<compacted_session_context>" + text + "</compacted_session_context>",
+  });
+  let release!: () => void;
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  client.assembleContextInternal = async () => {
+    await new Promise<void>(resolve => { release = resolve; started(); });
+    return response("older");
+  };
+  const first = engine.assemble(args);
+  await ready;
+  client.assembleContextInternal = async () => response("newer");
+  await engine.assemble(args);
+  release();
+  await first;
+  assert.equal(state.snapshots.get(args.sessionId)?.context, response("newer").systemPromptAddition);
+});
+
+test("predictive work is shared until ingestion and checks the requested token target", async () => {
+  const client = new FakeClient();
+  client.compactResponse = { didCompact: true, tokensAfter: 1200 };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "u", compactThreshold: 2000 });
+  const args = { sessionId: "single-flight", tokenBudget: 8000, currentTokenCount: 3000, messages: [makeMessage("user", "hello")] };
+  await Promise.all([engine.assemble(args), engine.assemble(args)]);
+  await engine.assemble(args);
+  const requests = () => client.calls.filter(call => call.method === "compactSession");
+  assert.equal(requests().length, 1);
+  assert.equal(requests()[0]!.params.contextWindowSize, 8000);
+  assert.equal(requests()[0]!.params.targetSize, 1400);
+  await engine.ingest({ sessionId: args.sessionId, message: { role: "user", content: "new input" } });
+  await engine.assemble(args);
+  assert.equal(requests().length, 2);
+  for (const after of [3000, 4500, 2500]) {
+    client.compactResponse = { didCompact: true, tokensAfter: after };
+    const result = await engine.compact({ ...args, compactionTarget: "threshold" });
+    assert.equal(result.ok, false);
+    assert.equal(result.compacted, false);
+  }
+});
+
+test("projection coverage preserves gaps, partial and live tool turns across cached assembly", async () => {
+  const { createHash } = await import("node:crypto");
+  const client = new FakeClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "u", compactSessionTokenBudget: 0 });
+  const source: Array<{ role: string; content: string | unknown[]; id?: string }> = Array.from({ length: 60 }, (_, i) => makeMessage("user", "message " + i, "id" + i));
+  const keys = source.map(m => createHash("sha256").update("id:" + m.id + "\0user\0" + m.content).digest());
+  keys.splice(2, 1);
+  const partial = makeMessage("assistant", "uncovered", "partial");
+  source.splice(5, 0, partial);
+  const call = {role:"assistant", content:[{ type: "toolCall", id: "call", name: "lookup", arguments: {} }], id:"invoke"};
+  const result = makeMessage("toolResult", "value", "result");
+  source.push(call, result);
+  const args = { sessionId: "coverage", messages: source, tokenBudget: 20000 };
+  client.assembleResponse = Object.assign({
+    messages: [], estimatedTokens: 15000,
+    systemPromptAddition: "<compacted_session_context>history</compacted_session_context>",
+  }, { coveredSourceKeys: keys });
+  for (let i = 0; i < 2; i++) {
+    const assembled = await engine.assemble(args);
+    assert.deepEqual(assembled.messages, [source[2], source[4], partial, source.at(-3), call, result]);
+    assert.strictEqual(assembled.messages.at(-1), result);
+    assert.ok(assembled.estimatedTokens < 15000);
+    client.assembleResponse = { messages: [], estimatedTokens: 15000, systemPromptAddition: "" };
+  }
 });

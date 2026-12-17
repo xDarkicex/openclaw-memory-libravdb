@@ -202,6 +202,20 @@ older content into smaller summaries, and keeps the raw recent tail intact.
 If the input is too small or the compactable portion does not clear local
 thresholds, compaction declines instead of forcing a rewrite.
 
+The daemon hashes every wire message into the manifest chain before selecting
+messages for semantic storage. Tool results advance the cursor without putting
+tool payloads in semantic memory. A batch ending in a filtered message saves
+its final index and hash separately for restart recovery.
+
+When the assembled response carries `covered_source_keys`, the plugin checks
+the original user turns against those keys. Each key binds a message ID or
+wire index to its role and content. A historical turn drops out only when
+every message matches. Partial turns and the newest user/tool exchange stay
+together. The cached projection uses the same keys. Responses without keys
+use the legacy turn-aligned suffix. The daemon's savings estimate covers
+compaction work only. The plugin recomputes the prompt estimate after
+selecting source messages and assembling the system context.
+
 ## Current Boundaries
 
 - `memoryPromptSection` stays lightweight

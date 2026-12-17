@@ -240,7 +240,7 @@ function requireSessionId(sessionId: string | undefined, operation: string): str
  */
 function normalizeCompactResult(
   response: Partial<CompactSessionResponse> | undefined,
-  options: { tokensBefore?: number; threshold?: number; logger?: LoggerLike } = {},
+  options: { tokensBefore?: number; threshold?: number; target?: number; logger?: LoggerLike } = {},
 ): OpenClawCompatibleCompactResult {
   const didCompact = response?.didCompact === true;
   const tokensBefore = normalizeCurrentTokenCount(options.tokensBefore) ?? 0;
@@ -259,7 +259,10 @@ function normalizeCompactResult(
     skippedNoNewTurns === true &&
     lastCompactedTurn != null &&
     lastCompactedTurn > 0n;
-  const effectiveCompacted = didCompact || alreadyCompacted;
+  const after = response?.tokensAfter;
+  const noSavings = didCompact && tokensBefore > 0 && typeof after === "number" && after >= tokensBefore;
+  const missedTarget = didCompact && options.target != null && typeof after === "number" && after > options.target;
+  const effectiveCompacted = (didCompact || alreadyCompacted) && !noSavings && !missedTarget;
 
   if (
     lastCompactedTurn != null ||
@@ -294,7 +297,7 @@ function normalizeCompactResult(
   // instead of accepting a bloated session.
   const threshold = options.threshold;
   const overBudget = threshold != null && tokensBefore >= threshold;
-  const engineRefused = !effectiveCompacted && overBudget;
+  const engineRefused = !effectiveCompacted && (overBudget || noSavings || missedTarget);
 
   const tokensAfter =
     didCompact && typeof response?.tokensAfter === "number" && response.tokensAfter >= 0
@@ -304,7 +307,7 @@ function normalizeCompactResult(
   return {
     ok: !engineRefused,
     compacted: effectiveCompacted,
-    ...(effectiveCompacted ? {} : { reason: engineRefused ? "overbudget_not_compacted" : "not_compacted" }),
+    ...(effectiveCompacted ? {} : { reason: noSavings ? "no_token_savings" : missedTarget ? "target_not_reached" : engineRefused ? "overbudget_not_compacted" : "not_compacted" }),
     result: {
       tokensBefore,
       ...(tokensAfter != null ? { tokensAfter } : {}),
@@ -968,7 +971,7 @@ function resolvePredictiveCompactionTarget(params: {
     return undefined;
   }
 
-  const belowThresholdTarget = Math.max(1, threshold - 1);
+  const belowThresholdTarget = Math.max(1, Math.floor(threshold * 0.7));
   return belowThresholdTarget < currentTokenCount
     ? belowThresholdTarget
     : Math.max(1, currentTokenCount - 1);
@@ -1309,7 +1312,39 @@ function stripCompactedSessionContext(text: string): string {
     .trim();
 }
 
+// Weak keys follow the session lifecycle across replacement engine factories.
+const latestAssembly = new WeakMap<object, object>();
+type PredictiveWork = {
+  target: number;
+  pending: Promise<OpenClawCompatibleCompactResult>;
+  projection?: object;
+};
+const predictiveWork = new WeakMap<object, PredictiveWork>();
+
+function coveredSource(message: OpenClawCompatibleMessage, index: number, keys: ReadonlySet<string>) {
+  const identity = message.id ? "id:" + message.id : "index:" + index;
+  const text = normalizeKernelContent(message.content, { retainOpenClawContext: true });
+  return keys.has(createHash("sha256").update(identity + "\0" + message.role + "\0" + text).digest("hex"));
+}
+
+// Drop only fully represented historical turns. An uncovered message keeps
+// its whole user/tool exchange together, including the original host objects.
+function uncoveredSource(messages: OpenClawCompatibleMessage[], keys: ReadonlySet<string>) {
+  const kept: OpenClawCompatibleMessage[] = [];
+  let start = 0;
+  while (start < messages.length) {
+    let end = start + 1;
+    while (end < messages.length && messages[end]?.role !== "user") end++;
+    let keep = end === messages.length || messages[start]?.role !== "user";
+    for (let i = start; !keep && i < end; i++) keep = !coveredSource(messages[i]!, i, keys);
+    if (keep) for (let i = start; i < end; i++) kept.push(messages[i]!);
+    start = end;
+  }
+  return kept;
+}
+
 type CompactedProjectionSnapshot = {
+  coverage?: ReadonlySet<string>;
   context: string;
   sourceStartIndex: number;
   boundarySignature: string;
@@ -2257,6 +2292,7 @@ export function buildContextEngineFactory(
     context: string,
     sourceStartIndex: number,
     boundarySignature: string,
+    coverage?: ReadonlySet<string>,
   ): void {
     const snapshots = compactedProjectionState.snapshots;
     snapshots.delete(sessionId);
@@ -2264,7 +2300,7 @@ export function buildContextEngineFactory(
       const oldest = snapshots.keys().next().value;
       if (oldest !== undefined) snapshots.delete(oldest);
     }
-    snapshots.set(sessionId, { context, sourceStartIndex, boundarySignature });
+    snapshots.set(sessionId, { context, sourceStartIndex, boundarySignature, coverage });
   }
 
   function getProjectionLifecycleToken(sessionId: string): object {
@@ -2755,6 +2791,7 @@ export function buildContextEngineFactory(
       sessionId: requireSessionId(args.sessionId, "compact"),
       force: args.force,
       ...(typeof targetSize === "number" ? { targetSize } : {}),
+      ...(args.tokenBudget ? { contextWindowSize: args.tokenBudget } : {}),
       ...(() => {
         const normalizedCurrentTokenCount = normalizeCurrentTokenCount(args.currentTokenCount);
         return normalizedCurrentTokenCount != null
@@ -2905,17 +2942,14 @@ export function buildContextEngineFactory(
       const response = await client.compactSession(request);
       const result = normalizeCompactResult(response, {
         tokensBefore: args.currentTokenCount,
+        target: args.targetSize ?? args.tokenBudget,
         logger,
         ...(threshold != null ? { threshold } : {}),
       });
       if (!isProjectionLifecycleCurrent(args.sessionId, lifecycleToken)) {
         return { ok: false, compacted: false, reason: "session lifecycle changed" };
       }
-      if (
-        result.ok &&
-        result.compacted &&
-        isProjectionLifecycleCurrent(args.sessionId, lifecycleToken)
-      ) {
+      if (response.didCompact || result.compacted) {
         if (response.didCompact === true) {
           const projectionToken = {};
           // A successful compact RPC is not enough to make an assembled
@@ -2943,6 +2977,26 @@ export function buildContextEngineFactory(
         reason: error instanceof Error ? error.message : String(error),
       };
     }
+  }
+
+  async function runPredictiveCompaction(
+    args: Parameters<typeof runCompaction>[0] & { targetSize: number },
+    changed?: (token: object) => void,
+  ) {
+    const key = args.lifecycleToken ?? getProjectionLifecycleToken(args.sessionId);
+    let work = predictiveWork.get(key);
+    if (!work || work.target !== args.targetSize) {
+      const entry: PredictiveWork = {
+        target: args.targetSize,
+        pending: runCompaction(args, token => { entry.projection = token; }),
+      };
+      predictiveWork.set(key, entry);
+      work = entry;
+    }
+    const result = await work.pending;
+    if (!result.ok && !work.projection && predictiveWork.get(key) === work) predictiveWork.delete(key);
+    if (work.projection) changed?.(work.projection);
+    return result;
   }
 
   async function performAfterTurnPredictiveCompaction(args: {
@@ -2978,7 +3032,7 @@ export function buildContextEngineFactory(
       targetSize: predictiveTargetSize,
       tokenBudget: args.tokenBudget,
     });
-    const compactionResult = await runCompaction({
+    const compactionResult = await runPredictiveCompaction({
       sessionId: args.sessionId,
       sessionKey: args.sessionKey,
       targetSize: predictiveTargetSize,
@@ -3069,13 +3123,15 @@ export function buildContextEngineFactory(
       );
       try {
         const client = await runtime.getClient(args);
-        return await client.ingestMessageKernel({
+        const result = await client.ingestMessageKernel({
           sessionId,
           sessionKey: args.sessionKey,
           userId,
           message: message as any,
           isHeartbeat: args.isHeartbeat,
         });
+        predictiveWork.delete(getProjectionLifecycleToken(sessionId));
+        return result;
       } catch (error) {
         logger.warn?.(
           `LibraVDB ingest failed sessionId=${sessionId}: ` +
@@ -3127,6 +3183,10 @@ export function buildContextEngineFactory(
           cachedCompactedProjection = undefined;
         }
       }
+      const assembly = {};
+      latestAssembly.set(assembleLifecycleToken, assembly);
+      const assemblyCurrent = () => latestAssembly.get(assembleLifecycleToken) === assembly &&
+        isProjectionStateCurrent(sessionId, assembleLifecycleToken, assembleProjectionToken);
       let compactionProjectionActive =
         compactedProjectionSessions.has(sessionId) || cachedCompactedProjection !== undefined;
 
@@ -3141,11 +3201,13 @@ export function buildContextEngineFactory(
       const normalizeWindow = 50;
       const recentMessages = selectTurnAlignedSourceSuffix(args.messages, normalizeWindow);
       const messages = normalizeKernelMessages(recentMessages);
-      const projectedSourceMessages = () => compactionProjectionActive
-        ? cachedCompactedProjection
-          ? args.messages.slice(cachedCompactedProjection.sourceStartIndex)
-          : recentMessages
-        : args.messages;
+      let coverage = cachedCompactedProjection?.coverage;
+      let uncovered: OpenClawCompatibleMessage[] | undefined;
+      const projectedSourceMessages = () => {
+        if (!compactionProjectionActive) return args.messages;
+        if (coverage) return uncovered ??= uncoveredSource(args.messages, coverage);
+        return cachedCompactedProjection ? args.messages.slice(cachedCompactedProjection.sourceStartIndex) : recentMessages;
+      };
       const buildAssembleFallback = (): OpenClawCompatibleAssembleResult => {
         if (!compactionProjectionActive) {
           return buildBudgetFallbackContext(args.messages, args.tokenBudget);
@@ -3192,7 +3254,7 @@ export function buildContextEngineFactory(
           targetSize: predictiveTargetSize,
           tokenBudget: args.tokenBudget,
         });
-        const compactionResult = await runCompaction(
+        const compactionResult = await runPredictiveCompaction(
           {
             sessionId,
             sessionKey: args.sessionKey,
@@ -3202,12 +3264,15 @@ export function buildContextEngineFactory(
             currentTokenCount: currentContextTokens,
           },
           (projectionToken) => {
-            assembleProjectionToken = projectionToken;
-            cachedCompactedProjection = undefined;
+            if (assembleProjectionToken !== projectionToken) {
+              assembleProjectionToken = projectionToken;
+              cachedCompactedProjection = undefined;
+              coverage = undefined;
+            }
           },
         );
         if (
-          !isProjectionStateCurrent(sessionId, assembleLifecycleToken, assembleProjectionToken)
+          !assemblyCurrent()
         ) {
           logger.warn?.(
             `LibraVDB discarded stale compaction result after session state change sessionId=${sessionId}`,
@@ -3232,7 +3297,7 @@ export function buildContextEngineFactory(
         });
         compactionProjectionActive =
           compactedProjectionSessions.has(sessionId) || cachedCompactedProjection !== undefined;
-        if (!compactionResult.ok && !compactionProjectionActive) {
+        if (!compactionResult.ok && !compactionProjectionActive && compactionResult.reason !== "target_not_reached") {
           logger.info?.(
             `LibraVDB predictive compaction blocked assemble path at ${currentContextTokens} tokens ` +
             `(threshold=${dynamicCompactThreshold}): ${compactionResult.reason ?? "compaction failed"}`,
@@ -3399,16 +3464,20 @@ export function buildContextEngineFactory(
                 : undefined;
             if (
               daemonCompactedProjectionContext &&
-              isProjectionStateCurrent(sessionId, assembleLifecycleToken, assembleProjectionToken)
+              assemblyCurrent()
             ) {
               cachedCompactedProjection = undefined;
-              const sourceStartIndex = args.messages.length - recentMessages.length;
+              coverage = resp.coveredSourceKeys?.length
+                ? new Set(resp.coveredSourceKeys.map(key => Buffer.from(key).toString("hex")))
+                : undefined;
+              const sourceStartIndex = coverage ? 0 : args.messages.length - recentMessages.length;
               const boundarySignature = buildProjectionBoundarySignature(args.messages, sourceStartIndex);
               rememberCompactedProjection(
                 sessionId,
                 daemonCompactedProjectionContext,
                 sourceStartIndex,
                 boundarySignature,
+                coverage,
               );
               activateCompactedProjection(sessionId, "assemble");
               compactionProjectionActive = true;
@@ -3436,6 +3505,9 @@ export function buildContextEngineFactory(
               sourceProjection,
               compactionProjectionActive ? "assembled" : PROMPT_AUTHORITY_PREASSEMBLY_MAY_OVERFLOW,
             );
+            if (coverage) {
+              assembled.estimatedTokens = approximateMessagesTokens(sourceProjection) + approximateTokenCount(assembled.systemPromptAddition);
+            }
             // Bootstrap context is consumed only on the first turn. Do not wait
             // for these RPCs on later turns just to discard their results.
             const isSessionBootstrap = messages.length <= 1;
@@ -3582,11 +3654,7 @@ export function buildContextEngineFactory(
         // The returned transcript is always an untouched source projection.
         // Once daemon compaction owns history, OpenClaw must precheck this
         // assembled suffix rather than the unwindowed session transcript.
-        const stateChanged = !isProjectionStateCurrent(
-          sessionId,
-          assembleLifecycleToken,
-          assembleProjectionToken,
-        );
+        const stateChanged = !assemblyCurrent();
         const compactedContextMissing =
           compactionProjectionActive &&
           extractCompactedSessionContext(enforced.systemPromptAddition) === undefined;
@@ -3644,11 +3712,7 @@ export function buildContextEngineFactory(
         logger.warn?.(
           `LibraVDB assemble failed, using budget-clamped fallback context: ${error instanceof Error ? error.message : String(error)}`,
         );
-        const stateCurrent = isProjectionStateCurrent(
-          sessionId,
-          assembleLifecycleToken,
-          assembleProjectionToken,
-        );
+        const stateCurrent = assemblyCurrent();
         const fallback = stateCurrent
           ? buildAssembleFallback()
           : buildBudgetFallbackContext(args.messages, args.tokenBudget);
@@ -3718,6 +3782,7 @@ export function buildContextEngineFactory(
           ? { targetSize: threshold }
           : {}),
       };
+      predictiveWork.delete(getProjectionLifecycleToken(args.sessionId));
       return await runCompaction(runArgs);
     },
     /**
@@ -4022,6 +4087,7 @@ export function buildContextEngineFactory(
           // commit, because asking the host to retry an already-durable turn
           // is worse than losing a prediction or a warm cache entry.
           try {
+            predictiveWork.delete(lifecycleToken);
             updateContinuityCache(args.sessionKey ?? sessionId, ingestMessages);
             await performAfterTurnPredictiveCompaction({
               sessionId,
