@@ -400,7 +400,7 @@ test("an explicit positive compactThreshold overrides zero compactSessionTokenBu
 
 test("zero compactSessionTokenBudget preserves explicit host and manual compaction", async () => {
   const client = new FakeClient();
-  client.compactResponse = { didCompact: true, tokensAfter: 20 };
+  client.compactResponse = { didCompact: true, tokensAfter: 10 };
   const engine = buildContextEngineFactory(fakeRuntime(client), {
     userId: "fixed-user",
     compactSessionTokenBudget: 0,
@@ -509,6 +509,43 @@ test("context engine aborts BeforeTurnKernel transport on local timeout", async 
   assert.equal(client.calls.filter((call) => call.method === "beforeTurnKernel").length, 1);
   assert.equal(client.beforeTurnSignal?.aborted, true);
   assert.equal(client.calls.filter((call) => call.method === "assembleContextInternal").length, 1);
+});
+
+test("prediction overlaps assembly and bootstrap reads run concurrently in stable prompt order", async () => {
+  const client = new FakeClient();
+  const starts = new Set<string>();
+  let open!: () => void;
+  const gate = new Promise<void>(resolve => { open = resolve; });
+  const arrive = async (key: string) => {
+    starts.add(key);
+    if (starts.size === 5) open();
+    await gate;
+  };
+  installBeforeTurnKernel(client, async () => {
+    await arrive("prediction");
+    return {predictions: []};
+  });
+  client.assembleContextInternal = async () => {
+    starts.add("assembly");
+    return client.assembleResponse;
+  };
+  client.searchTextCollections = async () => {
+    await arrive("continuity");
+    return {results: []};
+  };
+  Object.assign(client, {async getUserCard({userId}: {userId: string}) {
+    await arrive(userId);
+    return {cardJson: userId};
+  }});
+  const engine = buildContextEngineFactory(fakeRuntime(client), {
+    userId: "fixed-user", beforeTurnTimeoutMs: 1500, assembleTimeoutMs: 2000,
+  });
+  const result = await engine.assemble({
+    sessionId: "s1-overlap-" + Date.now(), messages: [makeMessage("user", "find my last note")],
+    tokenBudget: 4000, prompt: "find my last note",
+  });
+  assert.equal(starts.size, 5);
+  assert.match(result.systemPromptAddition, /bot_persona>[\s\S]*<user_context>[\s\S]*<continuity_context>/);
 });
 
 test("context engine clears assemble timeout after success and failure", async () => {
@@ -2787,6 +2824,53 @@ test("context engine assemble injects exact factual recall for marker tokens", a
   assert.equal(searchCall.params.text, marker);
 });
 
+test("exact recall binds the subject of means in both existing context and retrieved hits", async () => {
+  const client = new FakeClient();
+  const token = "ALPHA_PROJECT_CODE_123456";
+  const unrelated = `BETA_PROJECT_CODE_123456 means an archived project.\n${token} is pending review.`;
+  const right = `${token} means the Seattle migration.`;
+  client.assembleResponse.systemPromptAddition = unrelated;
+  client.searchResults = [
+    {id: "unrelated", score: 0.98, text: unrelated, metadata: {}},
+    {id: "right", score: 0.8, text: right, metadata: {}},
+  ];
+  const engine = buildContextEngineFactory(fakeRuntime(client), {userId:"fixed-user", beforeTurnEnabled:false});
+  const prompt = `What does ${token} mean?`;
+  const result = await engine.assemble({
+    sessionId:"s1-recall-subject", prompt, tokenBudget:4000,
+    messages:[makeMessage("assistant","previous"), makeMessage("user",prompt)],
+  });
+  assert.ok(result.systemPromptAddition.includes(`<memory_fact>${right}</memory_fact>`));
+  assert.equal(result.systemPromptAddition.includes(`<memory_fact>${token} is pending`), false);
+});
+
+test("exact recall probes missing tokens concurrently and preserves token order", async () => {
+  const client = new FakeClient();
+  const tokens = ["EXACT_ALPHA_ID_123456", "EXACT_BETA_ID_123456", "EXACT_GAMMA_ID_123456"];
+  const calls: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  client.searchTextCollections = async params => {
+    const text = String(params.text);
+    calls.push(text);
+    if (calls.length === 1) await gate;
+    else release();
+    return {results:[{id:text, score:1, text:`${text} means data.`, metadata:{}}]};
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), {
+    userId:"fixed-user", beforeTurnEnabled:false, assembleTimeoutMs:2000,
+  });
+  const prompt = tokens.join(" ");
+  const messages = [makeMessage("user", `${tokens[1]} means existing.`), makeMessage("user",prompt)];
+  const args = {sessionId:"s1-recall-parallel", prompt, messages};
+  await engine.assemble({...args, tokenBudget:32});
+  assert.deepEqual(calls, []);
+  const result = await engine.assemble({...args, tokenBudget:4000});
+  assert.deepEqual(calls, [tokens[0], tokens[2]]);
+  const facts = [...result.systemPromptAddition.matchAll(/<memory_fact>(.*?)<\/memory_fact>/g)];
+  assert.deepEqual(facts.map(match => match[1]), [`${tokens[0]} means data.`, `${tokens[2]} means data.`]);
+});
+
 test("context engine exact recall checks existing facts per block", async () => {
   const client = new FakeClient();
   const firstMarker = "FIRST_SESSION_MEMORY_MARKER_1234567890";
@@ -4786,13 +4870,14 @@ test("bootstrap does not orphan an ingestion that is still in flight", async () 
   let inFlight = 0;
   let maxInFlight = 0;
   const releases: Array<() => void> = [];
+  let calls = 0;
   (client as unknown as {
     afterTurnKernel: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
   }).afterTurnKernel = async (params) => {
     client.calls.push({ method: "afterTurnKernel", params });
     inFlight += 1;
     maxInFlight = Math.max(maxInFlight, inFlight);
-    await new Promise<void>((resolve) => { releases.push(resolve); });
+    if (++calls === 1) await new Promise<void>((resolve) => { releases.push(resolve); });
     inFlight -= 1;
     return { ok: true, turnCount: 1 };
   };
@@ -4832,9 +4917,111 @@ test("bootstrap does not orphan an ingestion that is still in flight", async () 
     "bootstrap orphaned the in-flight ingestion and a second one ran concurrently",
   );
 
-  for (let i = 0; i < 5 && releases.length > 0; i += 1) {
-    releases.shift()?.();
-    await tick();
-  }
+  // Checkpoint I/O can take arbitrarily many event-loop ticks. Only gate
+  // the first RPC and check the high-water mark after both have finished.
+  releases.shift()!();
   await flushIngestion(engine);
+  assert.equal(calls, 2);
+  assert.equal(maxInFlight, 1);
+});
+
+test("late assembly cannot overwrite a newer projection", async () => {
+  const client = new FakeClient();
+  const state = createCompactedProjectionState();
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "u" }, console, state);
+  const args = { sessionId: "ordered", tokenBudget: 10000, messages: [makeMessage("user", "hello")] };
+  const response = (text: string) => ({
+    messages: [], estimatedTokens: 40,
+    systemPromptAddition: "<compacted_session_context>" + text + "</compacted_session_context>",
+  });
+  let release!: () => void;
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  client.assembleContextInternal = async () => {
+    await new Promise<void>(resolve => { release = resolve; started(); });
+    return response("older");
+  };
+  const first = engine.assemble(args);
+  await ready;
+  client.assembleContextInternal = async () => response("newer");
+  await engine.assemble(args);
+  release();
+  await first;
+  assert.equal(state.snapshots.get(args.sessionId)?.context, response("newer").systemPromptAddition);
+});
+
+test("predictive work is shared until ingestion and checks the requested token target", async () => {
+  const client = new FakeClient();
+  client.compactResponse = { didCompact: true, tokensAfter: 1200 };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "u", compactThreshold: 2000 });
+  const args = { sessionId: "single-flight", tokenBudget: 8000, currentTokenCount: 3000, messages: [makeMessage("user", "hello")] };
+  await Promise.all([engine.assemble(args), engine.assemble(args)]);
+  await engine.assemble(args);
+  const requests = () => client.calls.filter(call => call.method === "compactSession");
+  assert.equal(requests().length, 1);
+  assert.equal(requests()[0]!.params.contextWindowSize, 8000);
+  assert.equal(requests()[0]!.params.targetSize, 1400);
+  await engine.ingest({ sessionId: args.sessionId, message: { role: "user", content: "new input" } });
+  await engine.assemble(args);
+  assert.equal(requests().length, 2);
+  for (const after of [3000, 4500, 2500]) {
+    client.compactResponse = { didCompact: true, tokensAfter: after };
+    const result = await engine.compact({ ...args, compactionTarget: "threshold" });
+    assert.equal(result.ok, false);
+    assert.equal(result.compacted, false);
+  }
+});
+
+test("projection coverage preserves gaps, partial and live tool turns across cached assembly", async () => {
+  const { createHash } = await import("node:crypto");
+  const client = new FakeClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "u", compactSessionTokenBudget: 0 });
+  const source: Array<{ role: string; content: string | unknown[]; id?: string }> = Array.from({ length: 60 }, (_, i) => makeMessage("user", "message " + i, "id" + i));
+  const keys = source.map(m => createHash("sha256").update("id:" + m.id + "\0user\0" + m.content).digest());
+  keys.splice(2, 1);
+  const partial = makeMessage("assistant", "uncovered", "partial");
+  source.splice(5, 0, partial);
+  const call = {role:"assistant", content:[{ type: "toolCall", id: "call", name: "lookup", arguments: {} }], id:"invoke"};
+  const result = makeMessage("toolResult", "value", "result");
+  source.push(call, result);
+  const args = { sessionId: "coverage", messages: source, tokenBudget: 20000 };
+  client.assembleResponse = Object.assign({
+    messages: [], estimatedTokens: 15000,
+    systemPromptAddition: "<compacted_session_context>history</compacted_session_context>",
+  }, { coveredSourceKeys: keys });
+  for (let i = 0; i < 2; i++) {
+    const assembled = await engine.assemble(args);
+    assert.deepEqual(assembled.messages, [source[2], source[4], partial, source.at(-3), call, result]);
+    assert.strictEqual(assembled.messages.at(-1), result);
+    assert.ok(assembled.estimatedTokens < 15000);
+    client.assembleResponse = { messages: [], estimatedTokens: 15000, systemPromptAddition: "" };
+  }
+});
+
+test("cursorless seed persists the daemon offset and disabled compaction budget", async () => {
+  const client = new FakeClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "u", compactSessionTokenBudget: 0 });
+  const sessionId = "seed-offset-" + process.pid;
+  const seedParentHash = "a".repeat(64);
+  const content = "new question";
+  const manifestTailHash = manifestStore.hashString("9user" + manifestStore.hashString(content) + seedParentHash);
+  client.afterTurnResponses = [{ seedParentHash, cursor: { lastProcessedIndex: 9, sessionVersion: 1, manifestTailHash } }];
+  await engine.afterTurn({sessionId, messages:[makeMessage("user",content)]});
+  await flushIngestion(engine);
+  const manifest = manifestStore.load(sessionId);
+  assert.equal(manifest.turns[0]?.index, 9);
+  assert.equal(manifest.tailHash, manifestTailHash);
+  assert.ok(manifestStore.verifyChain(manifest));
+  assert.equal(client.calls.find(c => c.method === "afterTurnKernel")?.params.compactSessionTokenBudget, 0);
+});
+
+test("injection budget preserves complete compacted history before optional text", async () => {
+  const client = new FakeClient();
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId:"u",tokenBudgetMax:40 });
+  const block = "<compacted_session_context>history</compacted_session_context>";
+  client.assembleResponse = {messages:[],estimatedTokens:500,systemPromptAddition:"optional ".repeat(120)+block};
+  const live = makeMessage("user","live question");
+  const result = await engine.assemble({sessionId:"whole-block",tokenBudget:9000,messages:[live]});
+  assert.ok(result.systemPromptAddition.includes(block));
+  assert.equal(result.messages.at(-1),live);
 });

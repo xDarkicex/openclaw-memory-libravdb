@@ -1,3 +1,4 @@
+import { TenantSearch } from "./tenant-search.js";
 import { createPromiseClient } from "@connectrpc/connect";
 import type { CallOptions, Interceptor } from "@connectrpc/connect";
 import type { PartialMessage } from "@bufbuild/protobuf";
@@ -7,7 +8,7 @@ import { createHmac } from "node:crypto";
 import fs from "node:fs";
 import type { LoggerLike } from "./types.js";
 import { formatError } from "./format-error.js";
-import { decodeRecordReference, encodeRecordReference, searchResultKey, type RoutedSearchResult } from "./record-reference.js";
+import { decodeRecordReference, encodeRecordReference, type RoutedSearchResult } from "./record-reference.js";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -299,6 +300,7 @@ export class LibravDBClient {
   private closed = false;
   private tenantKey: string | undefined;
   private readTenants: string[] = [];
+  private readonly tenantSearch = new TenantSearch();
 
   constructor(options: LibravDBClientOptions = {}) {
     this.secret = options.secret ?? loadSecretFromEnv();
@@ -495,7 +497,7 @@ export class LibravDBClient {
 
   // ── Search / query ───────────────────────────────────────────────
 
-  async queryMemory(query: string, collections: string[], zone?: string, options: QueryOptions = {}) {
+  async queryMemory(query: string, collections: string[], zone?: string, options: QueryOptions = {}): Promise<unknown> {
     this.guardOpen();
     if (!collections.length || this.readTenants.some(t => t !== this.tenantKey)) {
       throw new Error("Temporal query requires a single authorized scope.");
@@ -525,41 +527,17 @@ export class LibravDBClient {
 
   async searchTextCollections(
     req: PartialMessage<SearchTextCollectionsRequest>,
+    opts?: Pick<CallOptions, "signal">,
   ): Promise<SearchTextResponse> {
     this.guardOpen();
     if (this.readTenants.length === 0) {
-      return this.client.searchTextCollections(req);
+      return this.client.searchTextCollections(req, opts);
     }
-    // Fan-out must not retarget concurrent writes or restore a stale default.
-    // Bind the tenant to each read request and snapshot this search's access list.
-    const readTenants = [...this.readTenants];
-    const allResults: SearchTextResponse["results"] = [];
-    const seen = new Set<string>();
-    let succeeded = false;
-    let firstError: unknown;
-    for (const t of readTenants) {
-      try {
-        const resp = await this.client.searchTextCollections(req, {
-          headers: { "libravdb-tenant-key": t },
-        });
-        succeeded = true;
-        for (const r of resp.results ?? []) {
-          const dedupeKey = searchResultKey(r, t);
-          if (!seen.has(dedupeKey)) {
-            seen.add(dedupeKey);
-            allResults.push(r);
-          }
-        }
-      } catch (error) {
-        firstError ??= error;
-      }
-    }
-    if (!succeeded) {
-      throw firstError;
-    }
-    allResults.sort((left, right) => right.score - left.score);
-    const results = req.k && req.k > 0 ? allResults.slice(0, req.k) : allResults;
-    return { results } as SearchTextResponse;
+    return this.tenantSearch.search(this.readTenants, req.k, tenant =>
+      this.client.searchTextCollections(req, {
+        ...opts,
+        headers: { "libravdb-tenant-key": tenant },
+      }), opts?.signal);
   }
 
   async listCollection(req: PartialMessage<ListCollectionRequest>): Promise<ListCollectionResponse> {
@@ -645,6 +623,7 @@ export class LibravDBClient {
 
   async expandSummary(
     req: PartialMessage<ExpandSummaryRequest>,
+    opts?: Pick<CallOptions, "signal">,
   ): Promise<ExpandSummaryResponse> {
     this.guardOpen();
     const graphMode = Boolean(req.recordId);
@@ -667,7 +646,7 @@ export class LibravDBClient {
     }
     const response = await this.client.expandSummary(
       routed,
-      tenant ? { headers: { "libravdb-tenant-key": tenant } } : undefined,
+      tenant ? { ...opts, headers: { "libravdb-tenant-key": tenant } } : opts,
     );
     if (reference) {
       // Graph edges stay within the source tenant. Their collections are not
@@ -718,9 +697,10 @@ export class LibravDBClient {
 
   async getUserCard(
     req: PartialMessage<GetUserCardRequest>,
+    opts?: Pick<CallOptions, "signal">,
   ): Promise<GetUserCardResponse> {
     this.guardOpen();
-    return this.client.getUserCard(req);
+    return this.client.getUserCard(req, opts);
   }
 
   async listByMeta(
