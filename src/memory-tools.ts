@@ -203,7 +203,8 @@ export function createLibraVdbMemoryTools(
           const query = readRequiredStringParam(params, "query");
           try {
             const manager = await getManager(ctx, "tool-query");
-            const corpus = readMemoryCorpus(params.corpus);
+            const defaultCorpus = process.env.LIBRAVDB_QUERY_DEFAULT_CORPUS === "memory" ? "memory" : "all";
+            const corpus = readMemoryCorpus(params.corpus ?? defaultCorpus);
             if (corpus === "wiki") throw new TypeError("Unsupported corpus");
             const options = parseQueryOptions(params);
             const key = JSON.stringify([managerCacheKey(ctx), ctx.sessionId, query, params.zone, corpus, options],

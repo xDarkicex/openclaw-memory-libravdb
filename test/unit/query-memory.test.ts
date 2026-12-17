@@ -33,3 +33,22 @@ test("only concurrent, identical, scoped queries share an RPC and failures allow
   await Promise.all([ask("one"),ask("two")]);
   assert.equal(calls,3);
 });
+
+test("query defaults to primary durable memory even with an active session", async t => {
+  const before = process.env.LIBRAVDB_QUERY_DEFAULT_CORPUS;
+  t.after(() => {
+    if (before === undefined) delete process.env.LIBRAVDB_QUERY_DEFAULT_CORPUS;
+    else process.env.LIBRAVDB_QUERY_DEFAULT_CORPUS = before;
+  });
+  process.env.LIBRAVDB_QUERY_DEFAULT_CORPUS = "memory";
+  let observed: unknown;
+  const tools = createLibraVdbMemoryTools(async scope => ({
+    async status() { return {ok:true}; },
+    async queryMemory(_: string, collections: string[]) {
+      observed = [scope?.primaryOnly, collections];
+      return {status:"STATUS_RESOLVED"};
+    },
+  }) as never, {userId:"mq"} as PluginConfig, console);
+  await tools.createQueryTool({agentId:"main",sessionId:"s1"}).execute("q", {query:"When did I move?"});
+  assert.deepEqual(observed, [true, ["user:mq", "global"]]);
+});
