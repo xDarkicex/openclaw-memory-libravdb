@@ -233,9 +233,10 @@ export function createLibraVdbMemoryTools(
             const response = await pending;
             if ((params.corpus === "all" || params.corpus === undefined) &&
                 (response as {status?:string})?.status === "STATUS_INSUFFICIENT_EVIDENCE") {
-              if (Object.keys(options).every(k => k === "operation")) {
+              // Round and evidence budgets do not change the event being queried.
+              if (Object.keys(options).every(k => ["operation", "maxRounds", "maxEvidence"].includes(k))) {
                 const log = await loggedDecisions(getClient,ctx,query,options.operation).catch(() => undefined);
-                if (log) return jsonToolResult(log);
+                if (log) return jsonToolResult({...log, evidence:log.evidence.slice(0, options.maxEvidence ?? 3)});
               }
               const mention = await discussionTime(ctx, query, options, normalizeOptionalString(params.zone));
               if (mention) return jsonToolResult(mention);

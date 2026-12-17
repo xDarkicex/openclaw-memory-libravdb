@@ -93,3 +93,27 @@ test("a keyword-only when request explains how to retry without disabling the to
   assert.match(String(details.hint), /When did we first discuss/);
   assert.equal(details.disabled, undefined);
 });
+
+test("decision lookup accepts round limits, honors evidence budgets and preserves event constraints", async () => {
+  const tools = createLibraVdbMemoryTools(async scope => ({
+    async status() { return {ok:true}; },
+    async queryMemory() { return {status:"STATUS_INSUFFICIENT_EVIDENCE"}; },
+    async listByMeta() {
+      assert.equal(scope?.primaryOnly,true);
+      return {results:["a","b"].map(letter => {
+        const id = "note_"+letter.repeat(64);
+        return {id, metadataJson:new TextEncoder().encode(JSON.stringify({
+          note_owner:"main",note_id:id,note_kind:"decision",note_title:"Decision to build Libra Skill",
+          note_decided_on:"2026-11-27",note_sources:["source-"+letter],
+        }))};
+      })};
+    },
+  }) as never, {userId:"mq"} as PluginConfig, console);
+  const tool = tools.createQueryTool({agentId:"main"});
+  const args = {corpus:"all",maxRounds:2,operation:"when",query:"When did we decide to build Libra Skill?"};
+  const hit = (await tool.execute("ask", {...args,maxEvidence:1})).details as {time:string;evidence:unknown[]};
+  assert.equal(hit.time,"2026-11-27");
+  assert.equal(hit.evidence.length,1);
+  const constrained = await tool.execute("ask", {...args,kind:"episode"});
+  assert.deepEqual(constrained.details,{status:"STATUS_INSUFFICIENT_EVIDENCE"});
+});
