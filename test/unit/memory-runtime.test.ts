@@ -305,6 +305,11 @@ test("memory runtime bridge falls back to metadata text when search result text 
           metadataJson: new TextEncoder().encode(JSON.stringify({
             collection: "session:s1",
             text: metadataText,
+            why_ids: ["parent", false],
+            how_ids: ["child"],
+            memory_kind: "decision",
+            memory_signals: ["temporal"],
+            ts: 1700000000000,
           })),
         },
       ],
@@ -321,6 +326,10 @@ test("memory runtime bridge falls back to metadata text when search result text 
   }>;
   assert.equal(result.length, 1);
   assert.equal(result[0]?.snippet, metadataText);
+  assert.deepEqual(result[0], {
+    ...result[0], caused_by: ["parent"], leads_to: ["child"], kind: "decision",
+    signals: ["temporal"], timestamp: "2023-11-14T22:13:20.000Z",
+  });
   assert.equal(result[0]?.source, "sessions");
 
   const loaded = await manager.readFile({ relPath: result[0]?.path ?? "", from: 1, lines: 20 });
