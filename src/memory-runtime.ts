@@ -382,7 +382,17 @@ function toMemorySearchResult(
   text = resolveSearchResultText(item, meta),
 ) {
   const collection = typeof meta.collection === "string" ? meta.collection : "memory";
+  const kind = typeof meta.memory_kind === "string" ? meta.memory_kind : undefined;
+  const signals = stringArrayFromMeta(meta, "memory_signals");
+  const causedBy = stringArrayFromMeta(meta, "why_ids");
+  const leadsTo = stringArrayFromMeta(meta, "how_ids");
+  const timestamp = metaTimestamp(meta);
   return {
+    ...(kind ? { kind } : {}),
+    ...(signals ? { signals } : {}),
+    ...(causedBy ? { caused_by: causedBy } : {}),
+    ...(leadsTo ? { leads_to: leadsTo } : {}),
+    ...(timestamp ? { timestamp } : {}),
     path: searchResultPath(item),
     ...(item.sourceTenant === undefined ? {} : { recordId: searchResultPath(item) }),
     startLine: 1,
@@ -442,4 +452,35 @@ function normalizePositiveInteger(...values: Array<number | undefined>): number 
 
 function normalizeNumber(value: number | undefined): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function stringArrayFromMeta(meta: Record<string, unknown>, key: string): string[] | undefined {
+  const raw = meta[key];
+  if (Array.isArray(raw)) {
+    const filtered = raw.filter((v): v is string => typeof v === "string");
+    return filtered.length > 0 ? filtered : undefined;
+  }
+  return undefined;
+}
+
+function toSafeISOString(ms: number): string | undefined {
+  try {
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return undefined;
+    return d.toISOString();
+  } catch {
+    return undefined;
+  }
+}
+
+function metaTimestamp(meta: Record<string, unknown>): string | undefined {
+  const ts = meta.ts ?? meta.created_at ?? meta.ingested_at ?? meta.timestamp;
+  if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+    return toSafeISOString(ts);
+  }
+  if (typeof ts === "string" && ts.length > 0) {
+    const parsed = Date.parse(ts);
+    if (!Number.isNaN(parsed)) return toSafeISOString(parsed);
+  }
+  return undefined;
 }
