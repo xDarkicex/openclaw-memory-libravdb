@@ -15,6 +15,8 @@ const writeSchema = {
     title: {type:"string", minLength:1, maxLength:160},
     summary: {type:"string", minLength:1, maxLength:4000},
     kind: {type:"string", enum:kinds},
+    rationale: {type:"string", maxLength:1600, description:"For decisions, the documented reason. Include sources and use the subject as title."},
+    decidedOn: {type:"string", description:"Verified decision date YYYY-MM-DD. Omit if unknown. Never infer from the date logged."},
     tags: stringList(48),
     sources: {...stringList(256), description:"Source references or citations, never credentials."},
     related: {...stringList(69), description:"Existing note IDs to link to this note."},
@@ -46,6 +48,7 @@ function decode(hit: Hit, owner: string) {
   const m = JSON.parse(new TextDecoder().decode(hit.metadataJson));
   if (m?.note_owner !== owner || m.note_id !== hit.id || !idPattern.test(hit.id)) return;
   return {id:hit.id, title:m.note_title, summary:m.note_summary, kind:m.note_kind,
+    rationale:m.note_rationale, decidedOn:m.note_decided_on,
     tags:m.note_tags, sources:m.note_sources, related:m.hop_targets, createdAt:m.note_created_at};
 }
 
@@ -53,6 +56,26 @@ async function lookup(client:LibravDBClient, owner:string, id:string) {
   const rows = await client.listByMeta({collection, key:"note_id", value:id});
   const hit = rows.results.find(row => row.id === id);
   return hit && decode(hit, owner);
+}
+
+function subjectKey(owner:string, title:string) {
+  return JSON.stringify([owner,title.toLowerCase().replace(/^(?:our|the)\s+/, "").replace(/\s+/g," ").trim()]);
+}
+
+// Only explicit decision queries can consult the note graph. An agent's
+// summary is supporting evidence, not a verified user assertion.
+export async function loggedDecisions(getClient:ClientGetter, ctx:ClientScope, query:string) {
+  const subject = /^why did we (?:decide to )?(?:change|replace|update|improve|redesign|modify|switch) (?:our |the )?([^?]{1,160})\??$/i.exec(query.trim())?.[1];
+  if (!subject) return;
+  const owner = ctx.agentId?.trim() || /^agent:([^:]+):/.exec(ctx.sessionKey ?? "")?.[1] || "main";
+  const client = await getClient({...ctx,primaryOnly:true});
+  const {results} = await client.listByMeta({collection,key:"decision_subject",value:subjectKey(owner,subject)});
+  const notes = results.map(hit=>decode(hit,owner)).filter(n=>n?.kind==="decision" && n.rationale && n.sources?.length);
+  if (!notes.length) return;
+  return {operation:"explain",status:"STATUS_PARTIAL",coverage:"agent_notes",stop:"documented_rationale",
+    guidance:"Attribute these reasons to the cited decision log. The log date is not the decision date.",
+    evidence:notes.slice(0,3).map(n=>({kind:"agent_decision",recordId:n!.id,quote:n!.rationale,
+      sources:n!.sources,decidedOn:n!.decidedOn,loggedAt:n!.createdAt}))};
 }
 
 export function agentNoteTool(getClient:ClientGetter, ctx:ClientScope, search:boolean) {
@@ -88,18 +111,26 @@ export function agentNoteTool(getClient:ClientGetter, ctx:ClientScope, search:bo
         const tags = list(args.tags,48);
         const sources = list(args.sources,256);
         const related = list(args.related,69);
+        const rationale = args.rationale === undefined ? undefined : clean(args.rationale,1600);
+        const decidedOn = args.decidedOn === undefined ? undefined : clean(args.decidedOn,10);
+        if ((rationale || decidedOn) && (kind !== "decision" || !sources.length)) throw new TypeError();
+        if (rationale && isDreamPrompt(rationale)) throw new TypeError();
+        if (decidedOn && (!/^\d{4}-\d\d-\d\d$/.test(decidedOn) || !Number.isFinite(Date.parse(decidedOn)) ||
+            new Date(decidedOn).toISOString().slice(0,10) !== decidedOn)) throw new TypeError();
         if (!kinds.includes(kind) || isDreamPrompt(title) || isDreamPrompt(summary) ||
             related.some(id => !idPattern.test(id))) throw new TypeError();
         const id = "note_" + createHash("sha256").update(JSON.stringify(
-          [owner,title,summary,kind,tags,sources,related])).digest("hex");
+          [owner,title,summary,kind,tags,sources,related,...(rationale || decidedOn ? [rationale,decidedOn] : [])])).digest("hex");
         if (await lookup(client,owner,id)) return result({id,created:false});
         for (const link of related) {
           if (!await lookup(client,owner,link)) return result({error:"unknown_related_note"});
         }
         const meta = {note_id:id, note_owner:owner, note_title:title, note_summary:summary,
           note_kind:kind, note_tags:tags, note_sources:sources, hop_targets:related,
+          decision_subject: kind === "decision" ? subjectKey(owner,title) : undefined,
+          note_rationale:rationale, note_decided_on:decidedOn,
           note_created_at:new Date().toISOString(), provenance_class:"agent_note"};
-        const text = [title,summary,kind,tags.join(" ")].join("\n");
+        const text = [title,summary,rationale,kind,tags.join(" ")].filter(Boolean).join("\n");
         try {
           await client.insertAgentNote(id,text,meta);
         } catch (err) {

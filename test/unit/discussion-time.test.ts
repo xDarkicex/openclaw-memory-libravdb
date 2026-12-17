@@ -61,7 +61,11 @@ test("decision evidence links local user concerns without inventing a decision t
     add.run("Filter archive pollution",1,"assistant","assistant",2000);
     add.run("Filter archive pollution",1,"late","user",900000);
     assert.equal(decisionEvidence(db,"main","memory retrieval system","explain"),undefined);
+    const compound = "changing the memory retrieval system because of archive entries polluting the search results";
+    assert.equal(findDiscussion(db,"main",compound),undefined);
     add.run("Filter archive pollution",1,"proposal","user",3000);
+    assert.equal(findDiscussion(db,"main",compound)?.evidence[0].recordId,"issue");
+    assert.equal(findDiscussion(db,"main",compound.replace("memory retrieval","calendar")),undefined);
     const hit = decisionEvidence(db,"main","memory retrieval system","explain");
     assert.equal(hit?.status,"STATUS_PARTIAL");
     assert.deepEqual(hit?.evidence.map(e=>e.recordId),["issue","proposal"]);

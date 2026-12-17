@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { agentNoteTool } from "../../src/agent-notes.js";
+import { agentNoteTool, loggedDecisions } from "../../src/agent-notes.js";
 import { normalizeKernelMessage } from "../../src/context-engine.js";
 import type { ClientGetter } from "../../src/plugin-runtime.js";
 
@@ -9,9 +9,9 @@ test("agent notes use only the primary agent_notes graph and reject foreign link
   const client: ClientGetter = async scope => {
     assert.equal(scope?.primaryOnly,true);
     return {
-      async listByMeta({collection,value}:{collection:string;value:string}) {
+      async listByMeta({collection,key,value}:{collection:string;key:string;value:string}) {
         assert.equal(collection,"agent_notes");
-        return {results:rows.filter(r=>r.id===value)};
+        return {results:rows.filter(r=>JSON.parse(new TextDecoder().decode(r.metadataJson))[key]===value)};
       },
       async insertAgentNote(id:string,_text:string,meta:object) {
         rows.push({id,metadataJson:new TextEncoder().encode(JSON.stringify(meta)),score:1});
@@ -37,6 +37,17 @@ test("agent notes use only the primary agent_notes graph and reject foreign link
   assert.deepEqual(await call({...note,collection:"global"}),{error:"invalid_request"});
   assert.deepEqual(await call({query:"work",collection:"global"},true),{error:"invalid_request"});
   assert.equal(rows.length,2);
+  const decision = {...note,kind:"decision",rationale:"Links preserve references."};
+  assert.deepEqual(await call(decision),{error:"invalid_request"});
+  const sourced = {...decision,sources:["record-1"]};
+  assert.deepEqual(await call({...sourced,decidedOn:"2026-02-30"}),{error:"invalid_request"});
+  await call(sourced);
+  const why = "Why did we decide to change our design?";
+  const log = await loggedDecisions(client,{agentId:"main"},why);
+  assert.equal(log?.evidence[0].quote,decision.rationale);
+  assert.equal(log?.evidence[0].decidedOn,undefined);
+  assert.ok(log?.evidence[0].loggedAt);
+  assert.equal(await loggedDecisions(client,{agentId:"other"},why),undefined);
 });
 
 test("note tool payloads stay out of normalized assistant turns", () => {

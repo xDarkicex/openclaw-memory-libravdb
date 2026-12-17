@@ -1,3 +1,4 @@
+import { loggedDecisions } from "./agent-notes.js";
 import { discussionTime, discussionPair } from "./discussion-time.js";
 import { parseQueryOptions, querySchema } from "./query-options.js";
 import type { ClientGetter } from "./plugin-runtime.js";
@@ -232,6 +233,10 @@ export function createLibraVdbMemoryTools(
             const response = await pending;
             if ((params.corpus === "all" || params.corpus === undefined) &&
                 (response as {status?:string})?.status === "STATUS_INSUFFICIENT_EVIDENCE") {
+              if (Object.keys(options).every(k => k === "operation")) {
+                const log = await loggedDecisions(getClient,ctx,query).catch(() => undefined);
+                if (log) return jsonToolResult(log);
+              }
               const mention = await discussionTime(ctx, query, options, normalizeOptionalString(params.zone));
               if (mention) return jsonToolResult(mention);
             }

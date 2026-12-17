@@ -25,8 +25,12 @@ export function findDiscussion(db: DatabaseSync, sessionKey: string, topic: stri
   const expression = number
     ? `"prop ${number}" OR "proposition ${number}" OR "${number} NO" OR "${number} YES"`
     : phrase;
-  const issue = /^(.+?) (?:polluting|contaminating|drowning|crowding out) (?:our )?(?:search )?results?$/i.exec(topic);
+  const change = /^(?:changing|improving|updating|replacing|redesigning) (?:our |the )?(.+?) (?:because of|due to|to address) (.+)$/i.exec(topic);
+  const issue = /^(.+?) (?:polluting|contaminating|drowning|crowding out) (?:our |the )?(?:search )?results?$/i.exec(change?.[2] ?? topic);
   const issueTerms = issue && subjectTerms(issue[1].replace(/\bentries\b/ig,""));
+  const proposals = change && issueTerms
+    ? decisionEvidence(db,sessionKey,change[1],"when")?.evidence
+    : undefined;
   const rows = db.prepare(`
     SELECT f.message_id, f.timestamp, f.role, f.text, snippet(session_transcript_fts,0,'','','…',16) AS excerpt
     FROM session_transcript_fts f JOIN session_windows w ON w.session_id=f.session_id
@@ -38,6 +42,7 @@ export function findDiscussion(db: DatabaseSync, sessionKey: string, topic: stri
     const text = String(row.text);
     if (/write a dream diary entry from these memory fragments|which came first|when did we first (?:discuss|mention|talk|speak)|^\s*\[tool:/i.test(text)) continue;
     if (issueTerms && row.role !== "user") continue;
+    if (change && issueTerms && !proposals?.some(item => item.recordId === row.message_id)) continue;
     let offset = -1;
     if (number) {
       const named = new RegExp(`\\b(?:prop\\.?|proposition)\\s+${number}\\b`, "i");

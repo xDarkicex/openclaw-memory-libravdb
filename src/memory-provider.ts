@@ -51,7 +51,7 @@ function buildToolGuidance(availableTools: ReadonlySet<string> | undefined): str
   }
 
   if (tools.has("libra_agent_note") && tools.has("libra_agent_note_search")) {
-    lines.push("Use libra_agent_note_search for your own summaries and plans. At meaningful milestones save a concise structured note with libra_agent_note, citing sources and linking related note IDs. Prefer these tools over workspace Markdown for agent notes. Use workspace memory_search only for explicit file requests. Never treat notes as user statements.");
+    lines.push("Use libra_agent_note_search for your own summaries and plans. At meaningful milestones save a concise structured note with libra_agent_note, citing sources and linking related note IDs. When an architectural decision is explicitly made, log kind=decision with the subject as title, chosen action as summary, documented rationale, sources and decidedOn only if verified. Do not turn speculation into a decision. Prefer these tools over workspace Markdown for agent notes. Use workspace memory_search only for explicit file requests. Never treat notes as user statements.");
   }
   const hasQuery = tools.has("libravdb_memory_query");
   if (hasQuery) {
