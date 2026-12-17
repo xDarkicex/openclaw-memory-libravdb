@@ -234,7 +234,7 @@ export function createLibraVdbMemoryTools(
             if ((params.corpus === "all" || params.corpus === undefined) &&
                 (response as {status?:string})?.status === "STATUS_INSUFFICIENT_EVIDENCE") {
               if (Object.keys(options).every(k => k === "operation")) {
-                const log = await loggedDecisions(getClient,ctx,query).catch(() => undefined);
+                const log = await loggedDecisions(getClient,ctx,query,options.operation).catch(() => undefined);
                 if (log) return jsonToolResult(log);
               }
               const mention = await discussionTime(ctx, query, options, normalizeOptionalString(params.zone));

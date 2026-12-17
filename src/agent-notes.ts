@@ -62,9 +62,43 @@ function subjectKey(owner:string, title:string) {
   return JSON.stringify([owner,title.toLowerCase().replace(/^(?:our|the)\s+/, "").replace(/\s+/g," ").trim()]);
 }
 
+function validDecisionDate(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-\d\d-\d\d$/.test(value) &&
+    Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+}
+
+function decisionAction(title: string) {
+  return title.trim().toLowerCase().replace(/^decision\s+to\s+/, "")
+    .replace(/\s+[—–-]\s+(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day,?\s+)?(?:\d{4}-\d{2}-\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4})\b.*$/, "")
+    .replace(/\s+/g, " ");
+}
+
 // Only explicit decision queries can consult the note graph. An agent's
 // summary is supporting evidence, not a verified user assertion.
-export async function loggedDecisions(getClient:ClientGetter, ctx:ClientScope, query:string) {
+export async function loggedDecisions(getClient:ClientGetter, ctx:ClientScope, query:string, operation?:string) {
+  const action = /^when did we decide to ([^?]{1,160})[?]?$/i.exec(query.trim())?.[1];
+  if (action && (!operation || operation === "when")) {
+    const owner = ctx.agentId?.trim() || /^agent:([^:]+):/.exec(ctx.sessionKey ?? "")?.[1] || "main";
+    const client = await getClient({...ctx, primaryOnly:true});
+    // Older notes index the whole title, including the date. Match the full action
+    // within this owner's notes so that similar projects cannot supply the date.
+    const {results} = await client.listByMeta({collection, key:"note_owner", value:owner});
+    const matches = results.flatMap(hit => {
+      const note = decode(hit, owner);
+      if (note?.kind !== "decision" || typeof note.title !== "string" ||
+          decisionAction(note.title) !== decisionAction(action) || !validDecisionDate(note.decidedOn) ||
+          !Array.isArray(note.sources) || !note.sources.length) return [];
+      return [{kind:"agent_decision", recordId:note.id, quote:note.title,
+        decidedOn:note.decidedOn, sources:note.sources, loggedAt:note.createdAt}];
+    });
+    if (!matches.length) return;
+    const dates = new Set(matches.map(m => m.decidedOn));
+    return {operation:"when", coverage:"agent_notes", evidence:matches.slice(0,3),
+      guidance:"Attribute dates to the cited agent decision log. Do not infer a decision date from loggedAt.",
+      ...(dates.size === 1
+        ? {status:"STATUS_RESOLVED", time:matches[0]!.decidedOn, stop:"documented_decision"}
+        : {status:"STATUS_INSUFFICIENT_EVIDENCE", stop:"conflicting_decision_dates"})};
+  }
   const subject = /^why did we (?:decide to )?(?:change|replace|update|improve|redesign|modify|switch) (?:our |the )?([^?]{1,160})\??$/i.exec(query.trim())?.[1];
   if (!subject) return;
   const owner = ctx.agentId?.trim() || /^agent:([^:]+):/.exec(ctx.sessionKey ?? "")?.[1] || "main";
@@ -115,8 +149,7 @@ export function agentNoteTool(getClient:ClientGetter, ctx:ClientScope, search:bo
         const decidedOn = args.decidedOn === undefined ? undefined : clean(args.decidedOn,10);
         if ((rationale || decidedOn) && (kind !== "decision" || !sources.length)) throw new TypeError();
         if (rationale && isDreamPrompt(rationale)) throw new TypeError();
-        if (decidedOn && (!/^\d{4}-\d\d-\d\d$/.test(decidedOn) || !Number.isFinite(Date.parse(decidedOn)) ||
-            new Date(decidedOn).toISOString().slice(0,10) !== decidedOn)) throw new TypeError();
+        if (decidedOn && !validDecisionDate(decidedOn)) throw new TypeError();
         if (!kinds.includes(kind) || isDreamPrompt(title) || isDreamPrompt(summary) ||
             related.some(id => !idPattern.test(id))) throw new TypeError();
         const id = "note_" + createHash("sha256").update(JSON.stringify(
