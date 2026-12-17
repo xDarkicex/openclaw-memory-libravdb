@@ -1,3 +1,4 @@
+import { manifestOverlap } from "./manifest-overlap.js";
 import { appendDelta, checkpoint, loadActive, readCheckpointSync } from "./manifest-journal.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -244,53 +245,7 @@ export class TurnManifestStore {
     incomingMessages: KernelCompatibleMessage[],
     hostMessageIds?: ReadonlySet<string>,
   ): number {
-    if (manifest.turns.length === 0) {
-      return 0;
-    }
-
-    const maxOverlap = Math.min(manifest.turns.length, incomingMessages.length);
-    for (let overlapLength = maxOverlap; overlapLength > 0; overlapLength--) {
-      if (this.matchesManifestTail(manifest.turns, incomingMessages, overlapLength, hostMessageIds)) {
-        return overlapLength;
-      }
-    }
-
-    // No overlap found — OpenClaw trimmed too much or session diverged
-    return 0;
-  }
-
-  private matchesManifestTail(
-    turns: TurnEntry[],
-    incomingMessages: KernelCompatibleMessage[],
-    overlapLength: number,
-    hostMessageIds?: ReadonlySet<string>,
-  ): boolean {
-    const manifestStart = turns.length - overlapLength;
-    let hasMessageIdentity = false;
-
-    for (let i = 0; i < overlapLength; i++) {
-      const turn = turns[manifestStart + i];
-      const msg = incomingMessages[i];
-      if (!turn || !msg || turn.role !== msg.role || (turn.sourceContentHash ?? turn.contentHash) !== this.hashString(msg.content)) {
-        return false;
-      }
-      const incomingIdHash = msg.id ? this.hashString(msg.id) : undefined;
-      // Content-only matching remains necessary for legacy manifests and
-      // generated/rotated IDs. Two known host identities, however, must agree.
-      if (turn.idSource === "host" && turn.idHash && msg.id && hostMessageIds?.has(msg.id)
-        && turn.idHash !== incomingIdHash) {
-        return false;
-      }
-      if (turn.idHash || incomingIdHash) {
-        if (turn.idHash === incomingIdHash) {
-          hasMessageIdentity = true;
-        } else if (overlapLength === 1) {
-          return false;
-        }
-      }
-    }
-
-    return hasMessageIdentity || overlapLength > 1;
+    return manifestOverlap(manifest.turns, incomingMessages, text => this.hashString(text), hostMessageIds);
   }
 
   public appendACKedMessages(

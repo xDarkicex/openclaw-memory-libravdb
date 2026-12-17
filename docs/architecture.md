@@ -125,6 +125,32 @@ before extending a cached SHA-256 digest. The host can mutate old messages,
 so validation still visits the prefix and renders structured content. An edit,
 rewind or cache eviction causes a rebuild. Cached strings stay in memory only.
 
+### Prompt budgets and tenant reads
+
+Predictive and exact-recall sections charge every wrapper and separator against
+the same character budget. The estimator uses four UTF-16 code units per token.
+Truncation stops at a complete Unicode code point, reserves the marker, and
+never splits an escape sequence. A section is omitted if no item fits.
+
+Multi-tenant collection searches share four concurrent reads per client.
+Each search snapshots its tenant list, keeps the first hit per tenant,
+collection and record, and breaks score ties by tenant order then response
+position. A bounded heap retains the global top K. An unlimited request sorts
+all hits. An empty successful read counts as a success. If all reads fail, the
+first configured failure wins. Single-tenant calls bypass this scheduler.
+
+Compacted context always keeps the live turn. A backward scan counts message
+costs and records a suffix boundary only when a complete turn fits. The scan
+stops when the next message exceeds the remaining budget.
+
+Exact recall checks the system prompt first, then messages from newest to
+oldest, stopping once all requested definitions are present. The same matcher
+checks stored hits and prompt text. The case-sensitive token must appear
+immediately before `means`, optionally in quotes. Questions do not qualify.
+For example, “BETA means blue. ALPHA is pending review.” leaves ALPHA
+unresolved. Up to four missing definitions are fetched concurrently and
+inserted in query order. Each lookup selects its best match in one pass.
+
 ### Multi-speaker prompts
 
 For supported chat providers the prompt hook discovers participants in user
@@ -141,6 +167,15 @@ others. Display names and card text are escaped when constructing the prompt,
 and the hook labels the content as untrusted background data.
 
 ### Turn checkpoints and recovery
+
+Overlap matching examines at most the shorter of the incoming batch and
+acknowledged history. KMP failure links enumerate matching suffixes using
+role and source-content hashes. Fully authoritative host IDs can participate
+directly in this comparison. For mixed histories the matcher checks only
+positions where both IDs are authoritative. After four comparisons per
+message on average it switches to exact integer convolution to evaluate
+remaining alignments together. A single-message overlap always requires
+matching nonempty IDs.
 
 One queue serializes writes for a session in the gateway process. Independent
 sessions can make progress concurrently. Each destination and session has a

@@ -2824,6 +2824,53 @@ test("context engine assemble injects exact factual recall for marker tokens", a
   assert.equal(searchCall.params.text, marker);
 });
 
+test("exact recall binds the subject of means in both existing context and retrieved hits", async () => {
+  const client = new FakeClient();
+  const token = "ALPHA_PROJECT_CODE_123456";
+  const unrelated = `BETA_PROJECT_CODE_123456 means an archived project.\n${token} is pending review.`;
+  const right = `${token} means the Seattle migration.`;
+  client.assembleResponse.systemPromptAddition = unrelated;
+  client.searchResults = [
+    {id: "unrelated", score: 0.98, text: unrelated, metadata: {}},
+    {id: "right", score: 0.8, text: right, metadata: {}},
+  ];
+  const engine = buildContextEngineFactory(fakeRuntime(client), {userId:"fixed-user", beforeTurnEnabled:false});
+  const prompt = `What does ${token} mean?`;
+  const result = await engine.assemble({
+    sessionId:"s1-recall-subject", prompt, tokenBudget:4000,
+    messages:[makeMessage("assistant","previous"), makeMessage("user",prompt)],
+  });
+  assert.ok(result.systemPromptAddition.includes(`<memory_fact>${right}</memory_fact>`));
+  assert.equal(result.systemPromptAddition.includes(`<memory_fact>${token} is pending`), false);
+});
+
+test("exact recall probes missing tokens concurrently and preserves token order", async () => {
+  const client = new FakeClient();
+  const tokens = ["EXACT_ALPHA_ID_123456", "EXACT_BETA_ID_123456", "EXACT_GAMMA_ID_123456"];
+  const calls: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  client.searchTextCollections = async params => {
+    const text = String(params.text);
+    calls.push(text);
+    if (calls.length === 1) await gate;
+    else release();
+    return {results:[{id:text, score:1, text:`${text} means data.`, metadata:{}}]};
+  };
+  const engine = buildContextEngineFactory(fakeRuntime(client), {
+    userId:"fixed-user", beforeTurnEnabled:false, assembleTimeoutMs:2000,
+  });
+  const prompt = tokens.join(" ");
+  const messages = [makeMessage("user", `${tokens[1]} means existing.`), makeMessage("user",prompt)];
+  const args = {sessionId:"s1-recall-parallel", prompt, messages};
+  await engine.assemble({...args, tokenBudget:32});
+  assert.deepEqual(calls, []);
+  const result = await engine.assemble({...args, tokenBudget:4000});
+  assert.deepEqual(calls, [tokens[0], tokens[2]]);
+  const facts = [...result.systemPromptAddition.matchAll(/<memory_fact>(.*?)<\/memory_fact>/g)];
+  assert.deepEqual(facts.map(match => match[1]), [`${tokens[0]} means data.`, `${tokens[2]} means data.`]);
+});
+
 test("context engine exact recall checks existing facts per block", async () => {
   const client = new FakeClient();
   const firstMarker = "FIRST_SESSION_MEMORY_MARKER_1234567890";
