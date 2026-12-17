@@ -1,3 +1,4 @@
+import { diarySearchText } from "./dream-routing.js";
 import { createAgentExclusionGuard } from "./agent-exclusion.js";
 import { resolveIdentity, resolveTenantKey, resolveReadTenants } from "./identity.js";
 import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
@@ -416,9 +417,14 @@ export function register(api: OpenClawPluginApi) {
   // Hard constraint rules — injected as prependSystemContext at the system
   // prompt level (AGENTS.md equivalent) so the model treats them as hard rules.
   // @ts-expect-error: api.on types declare void return, runtime processes hook results.
-  api.on("before_prompt_build", async (_event, ctx) => {
+  api.on("before_prompt_build", async (event, ctx) => {
     if (isExcluded(ctx)) return;
-    const rulesText = buildRulesContext();
+    const prompt = (event as { prompt?: string }).prompt;
+    const lastLine = prompt?.trim().split("\n").pop();
+    const diaryHint = lastLine && diarySearchText(lastLine)
+      ? "This is explicit diary recall. Call libravdb_memory_search with the full dream question verbatim. Use the matching DREAMS.md entry and its date. Ordinary chats cannot establish diary contents."
+      : "";
+    const rulesText = [buildRulesContext(), diaryHint].filter(Boolean).join("\n");
     if (!rulesText) return;
     return { prependSystemContext: rulesText };
   });

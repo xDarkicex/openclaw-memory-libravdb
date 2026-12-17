@@ -1,4 +1,4 @@
-import { isDreamPrompt, isDreamSession, ordinaryTurnMessages } from "./dream-routing.js";
+import { isMaintenanceText, isDreamPrompt, isDreamSession, ordinaryTurnMessages } from "./dream-routing.js";
 import { createHash, randomUUID } from "node:crypto";
 import { ContinuityCache } from "./continuity-cache.js";
 import { buildRulesContext } from "./rules.js";
@@ -3113,7 +3113,7 @@ export function buildContextEngineFactory(
         sessionKey: args.sessionKey,
       });
       const message = normalizeKernelMessage(args.message);
-      if (isDreamPrompt(message.content)) return { ok: true };
+      if (isDreamPrompt(message.content) || isMaintenanceText(message.content)) return { ok: true };
       logger.info?.(
         `LibraVDB ingest sessionId=${sessionId} userId=${userId} ` +
         `role=${message.role} heartbeat=${args.isHeartbeat ?? false} ` +

@@ -53,9 +53,9 @@ function buildToolGuidance(availableTools: ReadonlySet<string> | undefined): str
 	if (hasSearch) {
 		lines.push(
 			"Call `libravdb_memory_search` once per user question for prior turns, remembered",
-			"facts, earliest interactions, and channel history. Do not answer memory",
+			"facts, earliest interactions, and channel history. For dream recall keep the full dream question verbatim. Do not answer memory",
 			"questions from prior transcript claims — perform a search every time.",
-			"After receiving results, use them directly; do not re-call in the same turn.",
+			"Only describe records you actually retrieved. A search miss cannot prove isolation, absence, or the contents of an unread export. Do not infer what was said to another assistant from local project details. After receiving results, use them directly; do not re-call in the same turn.",
 			...(hasGet
       ? [
         "After a `libravdb_memory_search` hit, call `libravdb_memory_get` when exact wording or more context is needed.",

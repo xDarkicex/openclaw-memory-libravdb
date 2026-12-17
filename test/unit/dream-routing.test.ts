@@ -75,3 +75,14 @@ test("dream recall keeps the diary separate from generator turns", () => {
   const next = { role: "user", content: "What about the wealth tax?" };
   assert.deepEqual(ordinaryTurnMessages([prompt, prompt, { role: "assistant", content: "diary" }, next]), [next]);
 });
+
+test("maintenance turns stay out of ordinary recall without masking user discussions", () => {
+  const question = { role: "user", content: "How does the memory flush turn work?" };
+  assert.deepEqual(ordinaryTurnMessages([
+    { role: "user", content: "Pre-compaction memory flush. Store durable memories." },
+    { role: "assistant", content: "copy of previous search" },
+    question,
+    { role: "assistant", content: "This is a memory flush turn. I need to append a summary." },
+    { role: "assistant", content: "NO_REPLY" },
+  ]), [question]);
+});

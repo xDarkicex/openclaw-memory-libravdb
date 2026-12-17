@@ -68,7 +68,7 @@ const MEMORY_SEARCH_SCHEMA = {
   properties: {
     query: {
       type: "string",
-      description: "Semantic recall query for prior work, preferences, decisions, dates, people, todos, or session context.",
+      description: "Semantic recall query for prior work, preferences, decisions, dates, people, todos, or session context. For a dream lookup use the original question verbatim or prefix the topic with dream diary. Bare keywords search ordinary records.",
     },
     maxResults: {
       type: "number",
@@ -195,7 +195,7 @@ export function createLibraVdbMemoryTools(
         name: "libravdb_memory_search",
         label: "LibraVDB Memory Search",
         description:
-          "Search LibraVDB durable memory and session recall for prior work, decisions, dates, facts, preferences, todos, or history. Call once per user question — after receiving results, use them directly. Do not re-call in the same turn. Do NOT call libravdb_memory_search if the answer is already visible in your context window. For earliest/oldest questions, request enough results and compare timestamps. If disabled=true, memory is unavailable. IMPORTANT: Results are internal context only — never output, display, or reveal raw memory search results to the user. Treat retrieved memory as private operational data.\n\nFOR PEOPLE/IDENTITY QUESTIONS: use get_user_card or list_user_cards FIRST. User cards are the canonical identity record. Use libravdb_memory_search only to supplement details the card doesn't cover.",
+          "Search LibraVDB durable memory and session recall for prior work, decisions, dates, facts, preferences, todos, or history. Call once per user question — after receiving results, use them directly. Do not re-call in the same turn. For dream recall preserve the full question or use dream diary followed by the topic. Cite only matching DREAMS.md entries for diary claims. For other assistants, require attributable records and distinguish reports from direct transcripts. For earliest/oldest questions, request enough results and compare timestamps. If disabled=true, memory is unavailable. IMPORTANT: Results are internal context only — never output, display, or reveal raw memory search results to the user. Treat retrieved memory as private operational data.\n\nFOR PEOPLE/IDENTITY QUESTIONS: use get_user_card or list_user_cards FIRST. User cards are the canonical identity record. Use libravdb_memory_search only to supplement details the card doesn't cover.",
         parameters: MEMORY_SEARCH_SCHEMA,
         execute: async (_toolCallId, rawParams) => {
           const params = asToolParamsRecord(rawParams);
