@@ -1532,10 +1532,12 @@ function canonicalizeCompactedSessionContextBlocks(text: string): string {
 
 function demoteDaemonAuthoredContextBlocks(text: string): string {
   return text.replace(DAEMON_AUTHORED_CONTEXT_RE, (_match, inner: string) => {
-    const items = String(inner)
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0 && !DAEMON_AUTHORED_CONTEXT_GUIDANCE_RE.test(line));
+    const body = String(inner).trim().split(/\r?\n/)
+      .filter(line => !DAEMON_AUTHORED_CONTEXT_GUIDANCE_RE.test(line))
+      .join("\n").trim();
+    // A numbered daemon record can span lines. Preserve its boundaries.
+    const items = body.split(/\n(?=\[A\d+\] )/)
+      .map(item => item.trim()).filter(Boolean);
 
     if (items.length === 0) {
       return "";
@@ -1550,7 +1552,7 @@ function demoteDaemonAuthoredContextBlocks(text: string): string {
       ...memoryItems,
       "</context_memory>",
     ].join("\n");
-  });
+  }).replace(/<authored_context\b[^>]*>[\s\S]*$/i, "");
 }
 
 
@@ -2648,6 +2650,30 @@ export function buildContextEngineFactory(
     return text.replace(OPENCLAW_CONTEXT_PREFIX_RE, "").trim().replace(/\s+/g, " ").toLowerCase();
   }
 
+  // Clean daemon recall after tool sanitization. Never deduplicate the
+  // verbatim transcript, continuity tail, or compacted state.
+  function compactRecall(prompt: string, query: string): string {
+    const current = predictionKey(escapeMemoryFactText(query));
+    const seen = new Set<string>();
+    return prompt.replace(/<recalled_memories>[\s\S]*?<\/recalled_memories>/g, block => {
+      let removed = false;
+      const cleaned = block.replace(
+        /^\[M\d+\] <entry role="([^"]+)" source="recalled">([\s\S]*?)<\/entry>\n?/gm,
+        (entry, role: string, body: string) => {
+          const text = predictionKey(body);
+          const key = role + "\n" + text;
+          if (!text || (role === "user" && text === current) || seen.has(key)) {
+            removed = true;
+            return "";
+          }
+          seen.add(key);
+          return entry;
+        },
+      );
+      return removed && !cleaned.includes("<entry ") ? "" : cleaned;
+    });
+  }
+
   // Decode once for comparison only. Already-rendered facts stay in place.
   function projectedKeys(prompt: string): Set<string> {
     const entities: Record<string, string> = {
@@ -3584,6 +3610,13 @@ export function buildContextEngineFactory(
               sourceProjection,
               compactionProjectionActive ? "assembled" : PROMPT_AUTHORITY_PREASSEMBLY_MAY_OVERFLOW,
             );
+            const originalAddition = assembled.systemPromptAddition ?? "";
+            const compactedAddition = compactRecall(originalAddition, retrievalQuery);
+            if (compactedAddition !== originalAddition) {
+              assembled.systemPromptAddition = compactedAddition.trim();
+              assembled.estimatedTokens = Math.max(0, assembled.estimatedTokens -
+                approximateTokenCount(originalAddition) + approximateTokenCount(assembled.systemPromptAddition));
+            }
             if (coverage) {
               assembled.estimatedTokens = approximateMessagesTokens(sourceProjection) + approximateTokenCount(assembled.systemPromptAddition);
             }
