@@ -3527,18 +3527,30 @@ export function buildContextEngineFactory(
                 return p.horizon === 1 && (p.expiresAtMs ?? 0n) > BigInt(now) && approved.has(i);
               })
             : [];
-          if (cachedPredictions === submitted) predictiveContextCache.delete(sessionId);
+          // A preflight assembly can precede the actual user query.
+          if (cachedPredictions === submitted && (beforeTurnQueryHint || predictions.length)) {
+            predictiveContextCache.delete(sessionId);
+          }
           const appendMemories = (
             rows: readonly { text?: string }[], tag: string, wrapper: string, instruction: string, limit: number,
           ) => {
             if (!rows.length || limit <= 0) return;
             const prompt = enforced.systemPromptAddition ?? "";
             const seen = projectedKeys(prompt);
+            seen.add(predictionKey(retrievalQuery));
+            if (beforeTurnQueryHint) seen.add(predictionKey(beforeTurnQueryHint));
+            // Numbered references need an exact anchor in ordinary vector hits.
+            const references = tag === "memory_item"
+              ? [...retrievalQuery.matchAll(/\b(?:prop(?:osition)?|bill|issue|pr|ticket|chapter|section)\s*#?\s*(\d+)\b/gi)].map(m => m[1])
+              : [];
             const items: AdaptiveInjectionItem[] = [];
             for (const row of rows) {
               const rawText = (row.text ?? "").replace(OPENCLAW_CONTEXT_PREFIX_RE, "").trim();
               const key = predictionKey(rawText);
-              if (!key || seen.has(key)) continue;
+              if (references.length && !rawText.match(/\b\d+\b/g)?.some(n => references.includes(n))) continue;
+              if (!key || seen.has(key) || /^\[tool:/i.test(rawText)
+                || isMaintenanceText(rawText) || isDreamPrompt(rawText)
+                || /^(?:write|the user wants(?: me to write)?) a dream diary entry\b/i.test(rawText)) continue;
               seen.add(key);
               items.push({ rawText, tag, attributes: "" });
               if (items.length >= limit) break;
@@ -4061,14 +4073,21 @@ export function buildContextEngineFactory(
               lifecycleToken,
             });
             if (!lifecycleIsCurrent()) throw new SessionLifecycleChangedError();
-            predictiveContextCache.delete(sessionId);
+            // The host can ingest the next question before BeforeTurn validates
+            // the previous response. Keep its witnesses until that check.
+            const pending = predictiveContextCache.get(sessionId);
+            const preservePending = pending?.client === client && pending.userId === userId
+              && Date.now() - pending.savedAt < 15 * 60_000
+              && pending.predictions.some(p => p.recordVersion)
+              && ingestMessages.every(m => m.role === "user");
+            if (!preservePending) predictiveContextCache.delete(sessionId);
             const predictions = result.predictions;
             if (Array.isArray(predictions) && predictions.length > 0) {
-              if (predictiveContextCache.size >= PREDICTIVE_CACHE_MAX_SIZE) {
+              if (!preservePending && predictiveContextCache.size >= PREDICTIVE_CACHE_MAX_SIZE) {
                 const oldest = predictiveContextCache.keys().next().value;
                 if (oldest !== undefined) predictiveContextCache.delete(oldest);
               }
-              predictiveContextCache.set(sessionId, { client, userId, savedAt: Date.now(), predictions });
+              if (!preservePending) predictiveContextCache.set(sessionId, { client, userId, savedAt: Date.now(), predictions });
               logger.info?.(
                 `LibraVDB predictive graph returned predictions sessionId=${sessionId} ` +
                 `count=${predictions.length}`,

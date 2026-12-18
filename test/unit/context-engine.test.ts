@@ -4900,3 +4900,37 @@ test("versioned shadow predictions require live validation and carry no text to 
   assert.ok(prompt.includes("verified target"), prompt);
   assert.ok(!prompt.includes("wrong topic") && !prompt.includes("expired target"));
 });
+
+test("automatic recall skips tool envelopes, diary instructions and the current question before limiting", async () => {
+  class Recall extends FakeClient {
+    async beforeTurnKernel() {
+      return { predictions: ["[tool:write] {}", "Write a dream diary entry", "  ISSUE 40   question?", "issue 401", "issue 40 evidence"].map(text => ({ text })) };
+    }
+  }
+  const engine = buildContextEngineFactory(fakeRuntime(new Recall()), { userId: "fixed-user", beforeTurnMaxMemories: 1 });
+  const prompt = "issue 40 question?";
+  const result = await engine.assemble({ sessionId: "clean", sessionKey: "sk1", prompt, messages: [makeMessage("user", prompt)], tokenBudget: 4000 });
+  assert.match(result.systemPromptAddition, /<memory_item>issue 40 evidence<\/memory_item>/);
+});
+
+test("preflight and user-only ingestion preserve the previous shadow batch for validation", async () => {
+  class Recall extends FakeClient {
+    async beforeTurnKernel() {
+      return { predictions: [], validatedPredictionIndices: [0] };
+    }
+  }
+  const client = new Recall();
+  client.afterTurnResponse = { ok: true, turnCount: 1, predictions: [{
+    id: "a", text: "previous evidence", reason: "shadow", sourceKind: "shadow", horizon: 1,
+    collection: "user:fixed-user", recordVersion: 3n, sourceGeneration: 7n, expiresAtMs: BigInt(Date.now() + 60000),
+  }] };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  const args = { sessionId: "preflight", sessionKey: "sk1", messages: [makeMessage("assistant", "first response")] };
+  await engine.afterTurn(args);
+  await engine.assemble({ ...args, prompt: "", tokenBudget: 4000 });
+  client.afterTurnResponse = { ok: true, turnCount: 2, predictions: [] };
+  const next = { ...args, messages: [makeMessage("user", "next question")] };
+  await engine.afterTurn(next);
+  const result = await engine.assemble({ ...next, prompt: "next question", tokenBudget: 4000 });
+  assert.match(result.systemPromptAddition, /previous evidence/);
+});
