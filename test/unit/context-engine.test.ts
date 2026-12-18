@@ -4924,13 +4924,25 @@ test("preflight and user-only ingestion preserve the previous shadow batch for v
     id: "a", text: "previous evidence", reason: "shadow", sourceKind: "shadow", horizon: 1,
     collection: "user:fixed-user", recordVersion: 3n, sourceGeneration: 7n, expiresAtMs: BigInt(Date.now() + 60000),
   }] };
-  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  const state = createCompactedProjectionState();
+  const runtime = fakeRuntime(client);
+  const create = () => buildContextEngineFactory(runtime, { userId: "fixed-user" }, console, state);
+  const first = create();
   const args = { sessionId: "preflight", sessionKey: "sk1", messages: [makeMessage("assistant", "first response")] };
-  await engine.afterTurn(args);
+  await first.afterTurn(args);
+  await flushIngestion(first);
+  assert.ok(state.predictions.has(args.sessionId));
+  await first.dispose();
+  const engine = create();
+  await engine.bootstrap(args);
   await engine.assemble({ ...args, prompt: "", tokenBudget: 4000 });
   client.afterTurnResponse = { ok: true, turnCount: 2, predictions: [] };
   const next = { ...args, messages: [makeMessage("user", "next question")] };
   await engine.afterTurn(next);
   const result = await engine.assemble({ ...next, prompt: "next question", tokenBudget: 4000 });
   assert.match(result.systemPromptAddition, /previous evidence/);
+  assert.equal(state.predictions.size, 0);
+  state.predictions.set(args.sessionId, { client: client as never, userId: "fixed-user", savedAt: Date.now(), predictions: [] });
+  clearCompactedProjectionState(state, args.sessionId);
+  assert.equal(state.predictions.size, 0);
 });

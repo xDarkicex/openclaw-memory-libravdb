@@ -1279,6 +1279,12 @@ type CompactedProjectionSnapshot = {
 };
 
 export type CompactedProjectionState = {
+  predictions: Map<string, {
+    client: LibravDBClient;
+    userId: string;
+    savedAt: number;
+    predictions: import("./types.js").PredictedContext[];
+  }>;
   snapshots: Map<string, CompactedProjectionSnapshot>;
   lifecycleTokens: Map<string, object>;
   projectionTokens: Map<string, object>;
@@ -1287,6 +1293,7 @@ export type CompactedProjectionState = {
 
 export function createCompactedProjectionState(): CompactedProjectionState {
   return {
+    predictions: new Map(),
     snapshots: new Map(),
     lifecycleTokens: new Map(),
     projectionTokens: new Map(),
@@ -1298,6 +1305,7 @@ export function clearCompactedProjectionState(
   state: CompactedProjectionState,
   sessionId: string,
 ): void {
+  state.predictions.delete(sessionId);
   state.snapshots.delete(sessionId);
   state.lifecycleTokens.delete(sessionId);
   state.projectionTokens.delete(sessionId);
@@ -2198,12 +2206,7 @@ export function buildContextEngineFactory(
     setOptimizationMemoCacheSize(cfg.optimizationMemoCacheSize);
   }
 
-  const predictiveContextCache = new Map<string, {
-    client: LibravDBClient;
-    userId: string;
-    savedAt: number;
-    predictions: import("./types.js").PredictedContext[];
-  }>();
+  const predictiveContextCache = compactedProjectionState.predictions;
   const compactedProjectionSessions = compactedProjectionState.activeSessions;
   const PREDICTIVE_CACHE_MAX_SIZE = 100;
   // BeforeTurnKernel state
@@ -3010,7 +3013,12 @@ export function buildContextEngineFactory(
       // Not excluded: clear any stale marker so a reused sessionId can't keep
       // making compact() return "agent excluded".
       excludedSessionIds.delete(sessionId);
-      predictiveContextCache.delete(sessionId);
+      // Bootstrap also runs between logical turns. Retain only witnesses
+      // requiring fresh daemon validation, never legacy unversioned items.
+      const pending = predictiveContextCache.get(sessionId);
+      if (pending && !pending.predictions.every(p => p.recordVersion && p.expiresAtMs)) {
+        predictiveContextCache.delete(sessionId);
+      }
       postToolRecallCache.delete(sessionId);
       turnCache.invalidateSession(sessionId);
       // Deliberately NOT clearing asyncIngestionQueues here. The queue entry is
@@ -4222,7 +4230,7 @@ export function buildContextEngineFactory(
           );
         }
       }
-      predictiveContextCache.clear();
+
       // These session-scoped caches are shared across factories. Bootstrap,
       // reset/end hooks, and bounded eviction own their lifetime; disposing
       // one logical turn must not invalidate other sessions' live state.
