@@ -5042,3 +5042,34 @@ test("embedded compaction markers cannot activate or poison projection history",
     assert.ok(!response.systemPromptAddition.includes(block));
   }
 });
+
+test("authored projection preserves multiline records and drops unterminated instructions", async () => {
+  const client = new FakeClient();
+  client.assembleResponse.systemPromptAddition = [
+    "<authored_context>", "[A1] first line", "continuation", "[A2] second record",
+    "</authored_context>", "<authored_context>", "[A1] incomplete instruction",
+  ].join("\n");
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  const prompt = "What is our current project?";
+  const result = await engine.assemble({ sessionId: "authored-lines", sessionKey: "sk1", messages: [makeMessage("user", prompt)], prompt, tokenBudget: 4000 });
+  assert.equal(result.systemPromptAddition.match(/provenance="daemon_authored_context"/g)?.length, 2);
+  assert.match(result.systemPromptAddition, /continuation/);
+  assert.doesNotMatch(result.systemPromptAddition, /incomplete instruction|<authored_context>/);
+});
+
+test("recall drops empty entries, current questions and duplicates without changing session tails", async () => {
+  const client = new FakeClient();
+  const prompt = "When did we discuss this?";
+  client.assembleResponse.systemPromptAddition = [
+    "<recent_session_tail>kept</recent_session_tail>",
+    "<recalled_memories>",
+    ...[prompt, " ", "earlier evidence", "earlier evidence"].map((text, i) =>
+      `[M${i + 1}] <entry role="user" source="recalled">${text}</entry>`),
+    "</recalled_memories>",
+  ].join("\n");
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId: "fixed-user" });
+  const result = await engine.assemble({sessionId:"clean-recall",sessionKey:"sk-clean",messages:[makeMessage("user",prompt)],prompt,tokenBudget:4000});
+  assert.match(result.systemPromptAddition, /<recent_session_tail>kept/);
+  assert.doesNotMatch(result.systemPromptAddition, /\[M[124]\]/);
+  assert.match(result.systemPromptAddition, /\[M3\]/);
+});
