@@ -1,6 +1,3 @@
-import { discussionScope } from "./mention-index.js";
-import { readSource, sourcePlan, unknownSource, type DispatchEvent, type DispatchContext } from "./source-reply.js";
-import { resolveUserCollection } from "./memory-scopes.js";
 import { diarySearchText } from "./dream-routing.js";
 import { agentNoteTool } from "./agent-notes.js";
 import { speakerContext } from "./speaker-context.js";
@@ -222,33 +219,6 @@ export function register(api: OpenClawPluginApi) {
   // TypeScript can't narrow through the ternary, so re-bind and guard.
   const runtime = runtimeOrNull;
   if (!runtime) return; // unreachable but satisfies the type checker
-  // Claim only authorized direct chat requests. No generative continuation
-  // can add assertions after the daemon has constructed its source answer.
-  // @ts-expect-error Local SDK shim predates the reply_dispatch result type.
-  api.on("reply_dispatch", async (event:unknown, context:unknown) => {
-    const e = event as DispatchEvent, c = context as DispatchContext;
-    if (process.env.LIBRAVDB_ENABLE_MEMORY_QUERY !== "1" || cfg.crossSessionRecall === false ||
-        e.isTailDispatch || e.sendPolicy !== "allow" || e.suppressUserDelivery ||
-        c.dispatchKind !== "agent" || e.ctx.ChatType !== "direct") return;
-    const sessionKey = e.sessionKey ?? e.ctx.SessionKey;
-    const scope = {sessionKey, agentId:"main", primaryOnly:true};
-    if (!discussionScope(scope) || isExcluded(scope)) return;
-    const query = e.ctx.RawBody ?? e.ctx.BodyForAgent ?? "";
-    const plan = sourcePlan(query);
-    if (!plan) return;
-    let text = unknownSource;
-    try {
-      const {userId} = resolveIdentity({configUserId:cfg.userId,identityPath:cfg.identityPath,
-        sessionKey,logger,noAutoPersist:true});
-      text = await readSource(await runtime.getClient(scope),resolveUserCollection(userId),query,plan);
-    } catch {
-      logger.warn?.("Verified discussion lookup unavailable");
-    }
-    const queuedFinal = !c.abortSignal?.aborted && c.dispatcher.sendFinalReply({text});
-    c.recordProcessed(queuedFinal ? "completed" : "skipped");
-    c.markIdle("source_answer");
-    return {handled:true,queuedFinal,counts:c.dispatcher.getQueuedCounts()};
-  });
   const compactedProjectionState = createCompactedProjectionState();
   runtime.onShutdown(() => agentExclusions.clear());
 

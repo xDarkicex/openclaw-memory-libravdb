@@ -49,7 +49,8 @@ function toolExcerpt(text: string): string | undefined {
   if (!value || /^\[tool:/i.test(value)) return;
   const usable = (s: string) => {
     const clean = s.trim();
-    if (!clean || /\?[”’"')*\s]*$/.test(clean) || /^(?:when did we|which came first|what did we|how did we)\b/i.test(clean)) return;
+    // Reject interrogative excerpts independent of subject and wording.
+    if (!clean || clean.includes("?")) return;
     return clean;
   };
   if (!/^[{\[]/.test(value)) return usable(value);

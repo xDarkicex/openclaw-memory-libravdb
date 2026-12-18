@@ -90,7 +90,7 @@ test("a keyword-only when request explains how to retry without disabling the to
   });
   const details = result.details as Record<string,unknown>;
   assert.equal(details.retryable, true);
-  assert.match(String(details.hint), /When did we first discuss/);
+  assert.deepEqual(details.missing, ["operands.event"]);
   assert.equal(details.disabled, undefined);
 });
 

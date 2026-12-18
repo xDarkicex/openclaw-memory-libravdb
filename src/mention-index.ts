@@ -4,14 +4,8 @@ import { join } from "node:path";
 import type { LibravDBClient, QueryOptions } from "./libravdb-client.js";
 import type { ClientScope } from "./plugin-runtime.js";
 import { ordinaryTurnMessages } from "./dream-routing.js";
-import { discussionPair, firstDiscussion } from "./discussion-time.js";
-
-export function mentionTopics(question: string) {
-  const pair = discussionPair(question);
-  if (pair?.length === 2) return pair;
-  const topic = firstDiscussion.exec(question)?.[1]?.trim();
-  return topic ? [topic] : undefined;
-}
+import { aliases } from "./discussion-terms.js";
+export { discussionOperands as mentionTopics } from "./discussion-terms.js";
 
 export function discussionScope(scope: ClientScope) {
   const source = process.env.LIBRAVDB_DISCUSSION_SESSION_KEY;
@@ -19,20 +13,8 @@ export function discussionScope(scope: ClientScope) {
     !!scope.sessionKey && (scope.sessionKey === source || scope.sessionKey === process.env.LIBRAVDB_DISCUSSION_REPLAY_KEY);
 }
 
-// Expand the existing transcript vocabulary before sending structured operands.
-// Numeric identifiers remain whole tokens. No dates or sequence inferred here.
-function aliases(topic: string) {
-  const parts = topic.trim().split(" ");
-  const label = parts[0].toLowerCase();
-  if (parts.length === 2 && ["prop","prop.","proposition"].includes(label) &&
-      parts[1] && [...parts[1]].every(c => c >= "0" && c <= "9")) {
-    return ["prop " + parts[1], "proposition " + parts[1]];
-  }
-  return [topic];
-}
-
 type Row = { ID:string; role:string; content:string; MS:number };
-type Evidence = {kind?:string;operand?:string;recordId?:string;version?:string;localTime?:string;role:string;identity:string; startByte?:number; eventTime:string; snapshot:string; quote:string};
+type Evidence = {kind?:string;operand?:string;recordId?:string;version?:string;localTime?:string;role:string;identity:string; startByte?:number;endByte?:number;collection?:string; eventTime:string; snapshot:string; quote:string};
 type Answer = {sameMessage?:boolean;mentionOrder?:string[];status:string; order?:string; evidence?:Evidence[]; time?:string; coverage?:string};
 export function describeOrder(answer:Answer,topics:string[]) {
   const [a,b] = answer.evidence ?? [];
@@ -45,12 +27,12 @@ export function describeOrder(answer:Answer,topics:string[]) {
 }
 
 export async function queryMentions(client:LibravDBClient,collection:string,query:string,topics:string[],zone:string|undefined,options:QueryOptions) {
-  const pages = await indexDiscussion(client,collection);
+  const pages=await indexDiscussion(client,collection);
   if (!pages) return;
   return readMentions(client,collection,query,topics,zone,options,pages);
 }
 
-export async function indexDiscussion(client:LibravDBClient,collection:string) {
+async function indexDiscussion(client:LibravDBClient,collection:string) {
   const sqlite = "node:sqlite";
   const { DatabaseSync } = await import(sqlite);
   const root = process.env.OPENCLAW_STATE_DIR || join(homedir(), ".openclaw");
@@ -63,8 +45,9 @@ export async function indexDiscussion(client:LibravDBClient,collection:string) {
       ORDER BY MS,ID LIMIT 8193`).all(process.env.LIBRAVDB_DISCUSSION_SESSION_KEY);
   } finally { db.close(); }
   if (!rows.length || rows.length>8192) return;
-  const turns = ordinaryTurnMessages(rows).filter(r => !r.content.trimStart().startsWith("[tool:") &&
-    !mentionTopics(r.content.trim().split("?")[0]+"?"));
+  // Preserve the original timeline. A question may establish a mention
+  // but is never itself a declarative claim.
+  const turns = ordinaryTurnMessages(rows).filter(r => !r.content.trimStart().startsWith("[tool:"));
   const pages:string[]=[];
   for(let n=0;n<turns.length;n+=64){
     const data=JSON.stringify(turns.slice(n,n+64).map(({ID,role,content,MS})=>({ID,Role:role,Text:content,MS})));
@@ -91,53 +74,58 @@ async function readMentions(client:LibravDBClient,collection:string,query:string
   return topics.length===2 ? describeOrder(response,topics) : response;
 }
 
-// Carry only the label vocabulary from recent user questions. A new question
-// must name its own identifiers. No transcript contents are cached here.
-export function referencedTopics(query:string, history:string[]) {
-  const families = new Map<string,string>();
-  const digits = (s:string) => !!s && [...s].every(c=>c>="0" && c<="9");
-  for (const text of history.slice(-8)) {
-    for (const topic of mentionTopics(text.trim().split("?")[0]+"?") ?? []) {
-      const [name,id,extra] = topic.split(" ");
-      if (!extra && digits(id)) {
-        for (const alias of aliases(topic)) families.set(alias.split(" ")[0].toLowerCase(),name);
-      }
+// The same token join is used for every turn. No intent classification,
+// question templates or history-dependent subject vocabulary.
+const segmenter = new Intl.Segmenter(undefined,{granularity:"word"});
+export function identifiers(text:string) {
+  const words = [...segmenter.segment(text)].filter(t=>t.isWordLike).map(t=>t.segment);
+  const result = new Map<string,string[]>();
+  const digits=(word:string)=>[...word].every(c=>c>="0"&&c<="9");
+  for(let i=1;i<words.length;i++){
+    if(!digits(words[i]) || digits(words[i-1]))continue;
+    const key=words[i-1]+" "+words[i];
+    const forms=aliases(key);
+    const id=forms[0].toLowerCase();
+    if(!result.has(id))result.set(id,[key,...forms.filter(x=>x.toLowerCase()!==key.toLowerCase())]);
+  }
+  return [...result.values()];
+}
+
+export function evidenceRows(answer:Answer & {stop?:string;truncated?:boolean},pages:string[],collection:string){
+  const rows=answer.evidence;
+  if(answer.status!=="STATUS_RESOLVED"||answer.stop!=="evidence_projection"||answer.truncated||
+      answer.coverage!=="retained_direct_messages"||!rows?.length)return;
+  const groups=new Map<string,{message:number;speaker:string;time:string;claims:{relation:string;subject:string;text:string;startByte:number}[]}>();
+  const versions=new Map<string,string>();
+  const clock=new Intl.DateTimeFormat("en-US",{timeZoneName:"short",year:"numeric",month:"long",
+    day:"numeric",hour:"numeric",minute:"2-digit",second:"2-digit",fractionalSecondDigits:3});
+  for(const w of rows){
+    if(!w.identity||!w.snapshot||w.snapshot!==rows[0].snapshot||!w.version||!w.recordId||!pages.includes(w.recordId)||
+       w.collection!=="_internal:mentions:"+collection||!w.operand||!w.quote||!["assistant","user"].includes(w.role)||
+       !w.kind||!["first_recorded_mention","entity_claim","context_claim","recorded_statement"].includes(w.kind)||
+       w.endByte!==(w.startByte??0)+Buffer.byteLength(w.quote))return;
+    const source=JSON.stringify([w.recordId,w.version,w.role,w.eventTime]);
+    if(versions.has(w.identity)&&versions.get(w.identity)!==source)return;
+    versions.set(w.identity,source);
+    let group=groups.get(w.identity);
+    if(!group){
+      group={message:groups.size+1,speaker:w.role,time:clock.format(new Date(w.eventTime)),claims:[]};
+      groups.set(w.identity,group);
     }
+    group.claims.push({relation:w.kind,subject:w.operand,text:w.quote,startByte:w.startByte??0});
   }
-  if (!families.size) return [];
-  const tokens = [...new Intl.Segmenter("en",{granularity:"word"}).segment(query)]
-    .filter(t=>t.isWordLike).map(t=>t.segment);
-  const result = new Set<string>();
-  for (let i=1;i<tokens.length;i++) {
-    const name = families.get(tokens[i-1].toLowerCase());
-    if (name && digits(tokens[i])) result.add(name+" "+tokens[i]);
-  }
-  return result.size<=2 ? [...result] : [];
+  return Array.from(groups.values());
 }
 
-export function projectMention(answer:Answer,topics:string[]) {
-  const [source,...rest] = answer.evidence ?? [];
-  if (!source?.identity || !source.snapshot || answer.status!=="STATUS_RESOLVED" ||
-      answer.coverage!=="retained_direct_messages") return;
-  if (topics.length===2) {
-    if (!rest[0] || rest[0].snapshot!==source.snapshot) return;
-    return {claims:undefined,topics,order:answer.order,sameMessage:answer.sameMessage,mentionOrder:answer.mentionOrder,
-      times:[source.localTime,rest[0].localTime]};
-  }
-  const allowed = new Set(aliases(topics[0]).map(label=>label.toLowerCase()));
-  const claims = rest.filter(e=>e.kind==="entity_claim" && e.operand && allowed.has(e.operand.toLowerCase()) &&
-    e.snapshot===source.snapshot && e.identity===source.identity && e.eventTime===source.eventTime &&
-    e.role===source.role && e.recordId===source.recordId && e.version===source.version)
-    .map(e=>({entity:topics[0],quote:e.quote}));
-  return {topic:topics[0],time:source.localTime,role:source.role,mention:source.quote,
-    ...(claims.length ? {claims} : {})};
-}
-
-// OpenClaw can deliver the new prompt before appending its user message.
-// A forecast hint may be absent on both preflight and tool continuations.
-export function discussionPlan(query: string, history: string[]) {
-  const question = query.split("?")[0].trim() + "?";
-  const temporal = mentionTopics(question);
-  const groups = temporal ? [temporal] : referencedTopics(question, history).map(topic => [topic]);
-  return { question, temporal, groups };
+export async function readEvidence(client:LibravDBClient,collection:string,query:string){
+  if(!query||Buffer.byteLength(query)>4096)return;
+  const keys=identifiers(query);
+  if(keys.length>4)return;
+  const pages=await indexDiscussion(client,collection);
+  if(!pages)return;
+  const operands=Object.fromEntries(keys.map((forms,i)=>[String(i),JSON.stringify(forms)]));
+  const answer=await client.queryMemory(query,[collection],undefined,{
+    domain:"evidence_projection",operation:"when",predicate:pages.join(","),operands,
+  }) as Answer;
+  return evidenceRows(answer,pages,collection);
 }

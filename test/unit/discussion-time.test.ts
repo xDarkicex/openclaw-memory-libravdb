@@ -83,15 +83,21 @@ test("snapshot identity, timestamps and byte offsets are independent", async () 
   assert.equal(Reflect.get(result({...a,snapshot:"46"}),"sameMessage"),undefined);
 });
 
-test("follow-up identifiers and attributed quotations are scoped to their source",async()=>{
-  const {referencedTopics,projectMention}=await import("../../src/mention-index.js");
-  const history=["When did we first discuss Ticket 87?"];
-  assert.deepEqual(referencedTopics("Contrast Ticket 12 with Ticket 87",history),["Ticket 12","Ticket 87"]);
-  assert.deepEqual(referencedTopics("What happened in 87?",history),[]);
-  assert.deepEqual(referencedTopics("Ticket 87",[]),[]);
-  const source={identity:"a",role:"assistant",eventTime:"2026-01-01",snapshot:"12",quote:"Ticket 87",recordId:"page",version:"9"};
-  const claim={...source,kind:"entity_claim",operand:"Ticket 12",quote:"restart"};
-  const result=projectMention({status:"STATUS_RESOLVED",coverage:"retained_direct_messages",
-    evidence:[source,claim,{...claim,operand:"Ticket 87",quote:"stop"},{...claim,identity:"b"},{...claim,version:"8"},{...claim,snapshot:"13"}]},["Ticket 87"]);
-  assert.deepEqual(result?.claims,[{entity:"Ticket 87",quote:"stop"}]);
+test("evidence stays bound to one read cut and source identity",async()=>{
+  const {evidenceRows}=await import("../../src/mention-index.js");
+  const source={identity:"a",role:"assistant",eventTime:"2026-01-01",snapshot:"12",quote:"π",recordId:"page",version:"9",
+    operand:"Ticket 87",endByte:2,collection:"_internal:mentions:user:test",kind:"entity_claim"};
+  const read=(other:Partial<typeof source>)=>evidenceRows({status:"STATUS_RESOLVED",coverage:"retained_direct_messages",
+    stop:"evidence_projection",evidence:[source,{...source,...other}]},["page"],"user:test");
+  assert.equal(read({})?.[0].claims[0].text,"π");
+  for(const change of [{snapshot:"13"},{version:"10"},{role:"user"},{endByte:1},{recordId:"elsewhere"},{collection:"other"}])
+    assert.equal(read(change),undefined);
+});
+
+test("temporal operand boundaries are independent of the reply format and subject vocabulary",async()=>{
+  const {discussionOperands,numberedTerm}=await import("../../src/discussion-terms.js");
+  assert.deepEqual(discussionOperands("Earliest mention of Reactor 81? Format as a list."),["Reactor 81"]);
+  assert.deepEqual(discussionOperands("Our first conversation about café fees or library hours?"),["café fees","library hours"]);
+  assert.equal(discussionOperands("Did Reactor 81 enter service first?"),undefined);
+  assert.equal(numberedTerm("Ticket 5")?.offset("Ticket 50"),-1);
 });
