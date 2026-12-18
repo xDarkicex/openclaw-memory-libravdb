@@ -1299,8 +1299,21 @@ const HAS_COMPACTED_SESSION_CONTEXT_RE = /<compacted_session_context\b/i;
 const COMPACTED_SESSION_RENDER_LEDGER_RE =
   /(?:^|\n)(?:Artifacts:|Constraints:|Open Next Steps:|Extracted context anchors:)(?:\n|$)/;
 
-function hasCompactedSessionContext(text: string): boolean {
-  return HAS_COMPACTED_SESSION_CONTEXT_RE.test(text);
+// The daemon emits one projection before every other tagged section.
+// Never interpret a marker from a recalled item or guidance as control data.
+function trustedDaemonProjection(text: string): string | undefined {
+  const start = text.indexOf("<");
+  if (start < 0) return undefined;
+  const block = /^<compacted_session_context(?:\s[^<>]*)?>([\s\S]*?)<\/compacted_session_context>/i.exec(text.slice(start));
+  if (!block || !block[1]?.trim() || HAS_COMPACTED_SESSION_CONTEXT_RE.test(block[1])) return undefined;
+  return block[0];
+}
+
+function neutralizeEmbeddedMarkers(text: string): string {
+  if (!HAS_COMPACTED_SESSION_CONTEXT_RE.test(text)) return text;
+  const block = trustedDaemonProjection(text);
+  const end = block ? text.indexOf("<") + block.length : 0;
+  return text.slice(0, end) + text.slice(end).replace(/<(?=\/?compacted_session_context\b)/gi, "&lt;");
 }
 
 function extractCompactedSessionContext(text: string): string | undefined {
@@ -1382,7 +1395,7 @@ export function clearCompactedProjectionState(
 
 function sanitizeDaemonSystemPromptAddition(text: string): string {
   return demoteDaemonAuthoredContextBlocks(
-    sanitizeToolCallPatterns(canonicalizeCompactedSessionContextBlocks(text)),
+    sanitizeToolCallPatterns(canonicalizeCompactedSessionContextBlocks(neutralizeEmbeddedMarkers(text))),
   );
 }
 
@@ -1886,7 +1899,7 @@ function truncateSystemPromptAdditionToTokenBudget(value: string, tokenBudget: n
   // Coverage is valid only for the complete set of published blocks.
   const blocks = extractCompactedSessionContext(value);
   if (blocks && approximateTokenCount(blocks) <= tokenBudget) return blocks;
-  const rest = hasCompactedSessionContext(value) ? stripCompactedSessionContext(value) : value;
+  const rest = HAS_COMPACTED_SESSION_CONTEXT_RE.test(value) ? stripCompactedSessionContext(value) : value;
   const end = Math.floor(tokenBudget * charsPerToken(rest));
   return rest.slice(0, end - Number(/[\uD800-\uDBFF]/.test(rest.charAt(end - 1))));
 }
@@ -3401,10 +3414,6 @@ export function buildContextEngineFactory(
         }
 
         if (cachedSystemPrompt !== undefined) {
-          if (hasCompactedSessionContext(cachedSystemPrompt)) {
-            activateCompactedProjection(sessionId, "assemble");
-            compactionProjectionActive = true;
-          }
           const sourceProjection = projectedSourceMessages();
           const mockResp = {
             messages: sourceProjection,
@@ -3479,7 +3488,7 @@ export function buildContextEngineFactory(
             }, { signal }));
             const daemonCompactedProjectionContext =
               typeof resp.systemPromptAddition === "string"
-                ? extractCompactedSessionContext(resp.systemPromptAddition)
+                ? trustedDaemonProjection(resp.systemPromptAddition)
                 : undefined;
             if (
               daemonCompactedProjectionContext &&
