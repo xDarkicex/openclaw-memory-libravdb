@@ -239,9 +239,32 @@ export class TranscriptHydration {
     return id;
   }
 
+  private hydrationIdle?: Promise<void>;
+  private latestRequest = 0;
+
   async hydrate(text: string, turnKey: string, byteBudget: number) {
     const started = performance.now();
     const empty = () => ({ context: "", selectedIds: [] as string[], hydratedIds: [] as string[], missingIds: [] as string[], deferredIds: [] as string[], status: "unavailable" as const, elapsedMs: performance.now() - started });
+    // Only the newest waiter may enter the stateful working set. Waiting
+    // consumes the same two-second budget as the transcript and evidence reads.
+    const request = ++this.latestRequest;
+    const generation = this.generation;
+    if (this.hydrationIdle) await this.hydrationIdle;
+    if (this.closed || generation !== this.generation || request !== this.latestRequest ||
+        performance.now() - started >= 2000) return empty();
+    let release!: () => void;
+    this.hydrationIdle = new Promise<void>(resolve => { release = resolve; });
+    try {
+      return await this.hydrateTurn(text, turnKey, byteBudget, request, started, empty);
+    } finally {
+      this.hydrationIdle = undefined;
+      release();
+    }
+  }
+
+  private async hydrateTurn(text: string, turnKey: string, byteBudget: number, request: number,
+    started: number, empty: () => { context: string; selectedIds: string[]; hydratedIds: string[];
+      missingIds: string[]; deferredIds: string[]; status: "unavailable"; elapsedMs: number }) {
     const newTurn = this.turnKey !== turnKey;
     if (newTurn) {
       this.turn++; this.turnKey = turnKey;
@@ -255,9 +278,9 @@ export class TranscriptHydration {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const head = await Promise.race([
       this.headPage(),
-      new Promise<Page>(resolve => { timer = setTimeout(() => resolve({ kind: "unavailable" }), 2000); }),
+      new Promise<Page>(resolve => { timer = setTimeout(() => resolve({ kind: "unavailable" }), Math.max(1, 2000 - (performance.now() - started))); }),
     ]).finally(() => { if (timer) clearTimeout(timer); });
-    if (generation !== this.generation || this.turnKey !== turnKey) return empty();
+    if (this.closed || request !== this.latestRequest || generation !== this.generation || this.turnKey !== turnKey) return empty();
     if (head.kind === "reset") { this.reset(head.cursor); return empty(); }
     if (head.kind !== "page") return empty();
     const continuityId = kind === "continuation" ? this.active?.id : undefined;
@@ -325,7 +348,7 @@ export class TranscriptHydration {
       },
       query: { text: turnInput.text, recentFrames: [], referencedIds: continuityId ? [continuityId] : [] },
       asOf: Date.now(), policy: { candidates: 10, frames: 2, evidenceReads: 4, byteBudget, timeoutMs: Math.max(1, Math.floor(2000 - (performance.now() - started))), minimumScore: 0.75 }, index, archive });
-    if (generation !== this.generation || this.turnKey !== turnKey) return empty();
+    if (this.closed || request !== this.latestRequest || generation !== this.generation || this.turnKey !== turnKey) return empty();
     this.projection = digest && packet.context ? { digest, context: packet.context, key: turnKey } : undefined;
     if (kind === "substantive") this.active = packet.context && packet.selectedIds.length
       ? { id: packet.selectedIds[0], lastUsedTurn: this.turn } : undefined;

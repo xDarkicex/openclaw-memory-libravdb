@@ -265,6 +265,27 @@ test("timed-out head reads stay bounded and recover after settlement", async () 
   await session.close();
 });
 
+test("the newest overlapping turn gets the real hydration working set", async () => {
+  const f = fixture();
+  const session = f.make();
+  await session.refresh();
+  let started!: () => void;
+  let resume!: () => void;
+  const reached = new Promise<void>(resolve => { started = resolve; });
+  const waiting = new Promise<void>(resolve => { resume = resolve; });
+  f.hooks.search = async () => { started(); await waiting; };
+  const first = session.hydrate("TLS", "A", 16000);
+  await reached;
+  const middle = session.hydrate("TLS", "B", 16000);
+  const latest = session.hydrate("secure connection", "C", 16000);
+  resume();
+  const [a, b, c] = await Promise.all([first, middle, latest]);
+  assert.equal(a.context, "");
+  assert.equal(b.context, "");
+  assert.match(c.context, /expired yesterday/);
+  await session.close();
+});
+
 test("owner publication cannot be rolled back by a late older turn", async () => {
   const source = readFileSync("src/context-engine.ts", "utf8");
   const block = source.slice(source.indexOf("          const key = hydrationTurnKey"), source.indexOf("          if (context && Buffer.byteLength(context)"));

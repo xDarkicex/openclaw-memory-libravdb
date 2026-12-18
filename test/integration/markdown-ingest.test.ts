@@ -877,8 +877,7 @@ test("markdown ingestion forwards raw markdown to the go sidecar and stays hash-
     ].join("\n"),
   );
 
-  fsApi.triggerAll("change");
-  await delay(25);
+  await handle.refresh();
 
   assert.equal(rpc.calls.filter((call) => call.method === "ingest_markdown_document").length, 1, "unchanged content should not reingest");
 
@@ -894,14 +893,14 @@ test("markdown ingestion forwards raw markdown to the go sidecar and stays hash-
   );
 
   fsApi.triggerAll("change");
-  await delay(25);
+  for (let i = 0; i < 100 && !rpc.documents.get(filePath)?.text.includes("duplicate inserts on change"); i++) await delay(10);
 
   assert.equal(rpc.calls.filter((call) => call.method === "ingest_markdown_document").length, 2, "changed content should reingest once");
   assert.equal(rpc.documents.get(filePath)?.text.includes("duplicate inserts on change"), true);
 
   await fsApi.rm(filePath);
   fsApi.triggerAll("change");
-  await delay(25);
+  for (let i = 0; i < 100 && rpc.documents.has(filePath); i++) await delay(10);
 
   assert.equal(rpc.calls.filter((call) => call.method === "delete_authored_document").length, 1, "file deletion should prune authored docs");
   assert.equal(rpc.documents.has(filePath), false);
