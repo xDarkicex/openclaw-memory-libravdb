@@ -122,3 +122,12 @@ export function projectMention(answer:Answer,topics:string[]) {
   return {topic:topics[0],time:source.localTime,role:source.role,mention:source.quote,
     ...(claims.length ? {claims} : {})};
 }
+
+// OpenClaw can deliver the new prompt before appending its user message.
+// A forecast hint may be absent on both preflight and tool continuations.
+export function discussionPlan(query: string, history: string[]) {
+  const question = query.split("?")[0].trim() + "?";
+  const temporal = mentionTopics(question);
+  const groups = temporal ? [temporal] : referencedTopics(question, history).map(topic => [topic]);
+  return { question, temporal, groups };
+}
