@@ -45,6 +45,12 @@ export function describeOrder(answer:Answer,topics:string[]) {
 }
 
 export async function queryMentions(client:LibravDBClient,collection:string,query:string,topics:string[],zone:string|undefined,options:QueryOptions) {
+  const pages = await indexDiscussion(client,collection);
+  if (!pages) return;
+  return readMentions(client,collection,query,topics,zone,options,pages);
+}
+
+export async function indexDiscussion(client:LibravDBClient,collection:string) {
   const sqlite = "node:sqlite";
   const { DatabaseSync } = await import(sqlite);
   const root = process.env.OPENCLAW_STATE_DIR || join(homedir(), ".openclaw");
@@ -68,6 +74,10 @@ export async function queryMentions(client:LibravDBClient,collection:string,quer
     pages.push(id);
   }
   if (!pages.length) return;
+  return pages;
+}
+
+async function readMentions(client:LibravDBClient,collection:string,query:string,topics:string[],zone:string|undefined,options:QueryOptions,pages:string[]) {
   const [left,right]=topics.map(t=>JSON.stringify(aliases(t)));
   const timeZone=zone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   const response=await client.queryMemory(query,[collection],timeZone,{

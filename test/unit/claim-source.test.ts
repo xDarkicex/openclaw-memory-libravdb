@@ -19,3 +19,21 @@ test("preflight and follow-up plans use the current question without forecasting
     [["Proposition 170"], ["Proposition 17"]]);
   assert.deepEqual(discussionPlan("Contrast 17 and 170?", [first]).groups, []);
 });
+
+import { sourcePlan } from "../../src/source-reply.js";
+test("source requests use whole labels and distinguish statement and order projections", () => {
+  assert.deepEqual(sourcePlan("How did we compare Ticket 9 and Ticket 90?"),{
+    operation:"order",domain:"source_claims",operands:{left:'["Ticket 9"]',right:'["Ticket 90"]'}});
+  assert.equal(sourcePlan("Which came first in our discussion, Bill 7 or Bill 8?")?.domain,"source_order");
+  assert.equal(sourcePlan("When did we first discuss Section 22?")?.domain,"source_when");
+  assert.equal(sourcePlan("What did we say about Chapter 8?")?.domain,"source_claims");
+  assert.equal(sourcePlan("Calculate 9 plus 90"),undefined);
+});
+
+test("literal topic complements preserve Unicode and multiword identity", () => {
+  assert.deepEqual(sourcePlan("When did we first discuss café pricing?")?.operands,
+    {event:'["café pricing"]'});
+  assert.deepEqual(sourcePlan("Which came first, our discussion of red apples or black tea?")?.operands,
+    {left:'["red apples"]',right:'["black tea"]'});
+  assert.equal(sourcePlan("We should discuss Chapter 7."), undefined);
+});

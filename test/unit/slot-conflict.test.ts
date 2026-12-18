@@ -38,6 +38,7 @@ const RUNTIME_TOOL_NAMES = [
 ];
 
 const ACTIVE_HOOK_NAMES = [
+  "reply_dispatch",
   "before_prompt_build",
   "before_prompt_build",
   "before_prompt_build",
@@ -151,6 +152,7 @@ test("slot check — ours: register succeeds", () => {
   assert.deepEqual(api.registrations.runtimeLifecycles, ["libravdb-shutdown"]);
 
   assert.deepEqual(api.registrations.hooks, [
+    "reply_dispatch",
     "before_prompt_build",
     "before_prompt_build",
     "before_prompt_build",
@@ -238,6 +240,7 @@ test("slot check — unset: register succeeds with warning", () => {
   assert.deepEqual(api.registrations.runtimeLifecycles, ["libravdb-shutdown"]);
 
   assert.deepEqual(api.registrations.hooks, [
+    "reply_dispatch",
     "before_prompt_build",
     "before_prompt_build",
     "before_prompt_build",
