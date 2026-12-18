@@ -32,8 +32,8 @@ function aliases(topic: string) {
 }
 
 type Row = { ID:string; role:string; content:string; MS:number };
-type Evidence = {localTime?:string;role:string;identity:string; startByte?:number; eventTime:string; snapshot:string; quote:string};
-type Answer = {status:string; order?:string; evidence?:Evidence[]; time?:string; coverage?:string};
+type Evidence = {kind?:string;operand?:string;recordId?:string;version?:string;localTime?:string;role:string;identity:string; startByte?:number; eventTime:string; snapshot:string; quote:string};
+type Answer = {sameMessage?:boolean;mentionOrder?:string[];status:string; order?:string; evidence?:Evidence[]; time?:string; coverage?:string};
 export function describeOrder(answer:Answer,topics:string[]) {
   const [a,b] = answer.evidence ?? [];
   if (answer.status !== "STATUS_RESOLVED" || !a?.identity || !b?.identity ||
@@ -79,4 +79,46 @@ export async function queryMentions(client:LibravDBClient,collection:string,quer
   for (const e of response.evidence ?? []) e.localTime=clock.format(new Date(e.eventTime));
 
   return topics.length===2 ? describeOrder(response,topics) : response;
+}
+
+// Carry only the label vocabulary from recent user questions. A new question
+// must name its own identifiers. No transcript contents are cached here.
+export function referencedTopics(query:string, history:string[]) {
+  const families = new Map<string,string>();
+  const digits = (s:string) => !!s && [...s].every(c=>c>="0" && c<="9");
+  for (const text of history.slice(-8)) {
+    for (const topic of mentionTopics(text.trim().split("?")[0]+"?") ?? []) {
+      const [name,id,extra] = topic.split(" ");
+      if (!extra && digits(id)) {
+        for (const alias of aliases(topic)) families.set(alias.split(" ")[0].toLowerCase(),name);
+      }
+    }
+  }
+  if (!families.size) return [];
+  const tokens = [...new Intl.Segmenter("en",{granularity:"word"}).segment(query)]
+    .filter(t=>t.isWordLike).map(t=>t.segment);
+  const result = new Set<string>();
+  for (let i=1;i<tokens.length;i++) {
+    const name = families.get(tokens[i-1].toLowerCase());
+    if (name && digits(tokens[i])) result.add(name+" "+tokens[i]);
+  }
+  return result.size<=2 ? [...result] : [];
+}
+
+export function projectMention(answer:Answer,topics:string[]) {
+  const [source,...rest] = answer.evidence ?? [];
+  if (!source?.identity || !source.snapshot || answer.status!=="STATUS_RESOLVED" ||
+      answer.coverage!=="retained_direct_messages") return;
+  if (topics.length===2) {
+    if (!rest[0] || rest[0].snapshot!==source.snapshot) return;
+    return {claims:undefined,topics,order:answer.order,sameMessage:answer.sameMessage,mentionOrder:answer.mentionOrder,
+      times:[source.localTime,rest[0].localTime]};
+  }
+  const allowed = new Set(aliases(topics[0]).map(label=>label.toLowerCase()));
+  const claims = rest.filter(e=>e.kind==="entity_claim" && e.operand && allowed.has(e.operand.toLowerCase()) &&
+    e.snapshot===source.snapshot && e.identity===source.identity && e.eventTime===source.eventTime &&
+    e.role===source.role && e.recordId===source.recordId && e.version===source.version)
+    .map(e=>({entity:topics[0],quote:e.quote}));
+  return {topic:topics[0],time:source.localTime,role:source.role,mention:source.quote,
+    ...(claims.length ? {claims} : {})};
 }
