@@ -6,6 +6,7 @@ import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 
 export interface ClientScope {
+  primaryOnly?: boolean;
   agentId?: string;
   sessionKey?: string;
   sessionId?: string;
@@ -109,7 +110,7 @@ export function createPluginRuntime(
       else agentId = sessionAgents.get(scope.sessionId);
     }
     const tenantKey = resolveTenantKey(cfg, agentId);
-    const readTenants = resolveReadTenants(cfg, agentId) ?? [];
+    const readTenants = scope.primaryOnly ? [] : resolveReadTenants(cfg, agentId) ?? [];
     return { tenantKey, readTenants };
   };
 
