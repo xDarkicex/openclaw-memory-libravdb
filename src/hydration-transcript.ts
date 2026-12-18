@@ -42,6 +42,26 @@ export function classifyHydrationPrompt(text: string): HydrationPromptKind {
   return "substantive";
 }
 
+// Never replay transport envelopes, failed requests or incomplete JSON as facts.
+// A verified search span can end mid-array; only decode a complete quoted field.
+function toolExcerpt(text: string): string | undefined {
+  const value = text.trim();
+  if (!value || /^\[tool:/i.test(value)) return;
+  const usable = (s: string) => {
+    const clean = s.trim();
+    if (!clean || /\?[”’"')*\s]*$/.test(clean) || /^(?:when did we|which came first|what did we|how did we)\b/i.test(clean)) return;
+    return clean;
+  };
+  if (!/^[{\[]/.test(value)) return usable(value);
+  if (/"(?:error|disabled)"\s*:|"status"\s*:\s*"STATUS_(?!RESOLVED")/.test(value)) return;
+  for (const field of value.matchAll(/"(?:snippet|quote|text|output|answer)"\s*:\s*("(?:[^"\\]|\\.)*")/g)) {
+    try {
+      const text = usable(JSON.parse(field[1]) as string);
+      if (text) return text;
+    } catch { continue; }
+  }
+}
+
 /** Canonical transcript pointers; the vector collection holds only compact descriptors. */
 export class TranscriptHydration {
   private working: HydrationWorkingSet;
@@ -60,11 +80,20 @@ export class TranscriptHydration {
   private active?: { id: string; lastUsedTurn: number };
   private turnInput?: { key: string; text: string; kind: HydrationPromptKind };
   private generation = 0;
+  private readonly presented = new Map<string, number>();
+  private projection?: { key: string; digest: string; context: string };
+
+  markPresented(key: string, context: string) {
+    if (this.turnKey !== key || this.projection?.key !== key || this.projection.context !== context) return;
+    this.presented.set(this.projection.digest, this.turn);
+    for (const [digest, turn] of this.presented) if (this.turn - turn >= 5) this.presented.delete(digest);
+  }
 
   private reset(cursor?: string) {
     this.generation++; this.topicEpoch++;
     this.cursor = cursor; this.pending = []; this.active = undefined; this.sealedTail = undefined;
     this.turnKey = undefined; this.turnInput = undefined;
+    this.projection = undefined; this.presented.clear();
     // Replace rather than clear: an older hydration may still be awaiting I/O.
     this.working = new HydrationWorkingSet(this.scope);
   }
@@ -245,7 +274,9 @@ export class TranscriptHydration {
       const end = terminal.entries?.[0];
       if (terminal.kind !== "page" || end?.entryId !== value.terminal.entryId ||
           hash(visibleText(end.message)) !== value.terminalDigest) return;
-      stored.set(r.id, value); return value.frame;
+      stored.set(r.id, value);
+      return { ...value.frame, evidence: value.frame.evidence.filter(ref =>
+        ref.kind === "tool-result" && value.locations[ref.id]?.start === 0) };
     };
     const index: HydrationIndex = {
       get: async ({ ids, signal }) => {
@@ -274,13 +305,27 @@ export class TranscriptHydration {
       const page = await this.page(loc.cursor, signal);
       const entry = page.entries?.[0];
       if (signal.aborted || page.kind !== "page" || entry?.entryId !== loc.entryId) return;
-      const b = blocks(entry.message)[loc.block]; if (!b) return;
-      return { scope: this.scope, eventId, id: ref.id, revision: ref.revision, text: blockText(b).slice(loc.start, loc.end) };
+      if (!["toolResult", "tool"].includes(entry.message.role)) return;
+      const b = blocks(entry.message)[loc.block];
+      if (b?.type !== "text" || typeof b.text !== "string") return;
+      return { scope: this.scope, eventId, id: ref.id, revision: ref.revision, text: b.text.slice(loc.start, loc.end) };
     } };
+    let digest: string | undefined;
     const packet = await this.working.hydrate({ scope: this.scope, turn: this.turn,
+      projectEvidence: (_ref, raw) => {
+        const excerpt = toolExcerpt(raw);
+        if (!excerpt) return;
+        const text = excerpt.length > 480 ? excerpt.slice(0, 479) + "…" : excerpt;
+        const key = hash(text);
+        const previous = this.presented.get(key);
+        if (kind !== "continuation" && previous !== undefined && previous !== this.turn && this.turn - previous < 5) return;
+        digest = key;
+        return text;
+      },
       query: { text: turnInput.text, recentFrames: [], referencedIds: continuityId ? [continuityId] : [] },
       asOf: Date.now(), policy: { candidates: 10, frames: 2, evidenceReads: 4, byteBudget, timeoutMs: Math.max(1, Math.floor(2000 - (performance.now() - started))), minimumScore: 0.75 }, index, archive });
     if (generation !== this.generation || this.turnKey !== turnKey) return empty();
+    this.projection = digest && packet.context ? { digest, context: packet.context, key: turnKey } : undefined;
     if (kind === "substantive") this.active = packet.context && packet.selectedIds.length
       ? { id: packet.selectedIds[0], lastUsedTurn: this.turn } : undefined;
     else if (kind === "continuation" && continuityId && packet.context && packet.selectedIds.includes(continuityId))

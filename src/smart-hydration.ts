@@ -88,6 +88,8 @@ export async function hydrateHistory(input: {
   signal?: AbortSignal;
   /** Retention nominates candidates; it never grants relevance or authority. */
   retainedIds?: string[];
+  /** Optional serving projection. Only called on fully verified archive reads. */
+  projectEvidence?: (ref: EvidenceRef, text: string) => string | undefined;
 }): Promise<HydrationPacket> {
   const start = performance.now();
   const { scope, policy, index, archive } = input;
@@ -182,6 +184,12 @@ export async function hydrateHistory(input: {
         reservedBytes += reserve;
       }
     }
+    // Keep the conservative read plan, but separate internal descriptors and
+    // integrity witnesses from the prompt when serving transcript excerpts.
+    if (input.projectEvidence) {
+      records.length = 0;
+      packet.selectedIds.length = 0;
+    }
     for (const { frame, ref } of planned) {
       const evidence = await call(() => archive.read({ scope, eventId: frame.id, ref, maxBytes: ref.utf8Bytes, signal: controller.signal }));
       if (!evidence || !sameScope(evidence.scope, scope) || evidence.eventId !== frame.id ||
@@ -189,6 +197,14 @@ export async function hydrateHistory(input: {
           createHash("sha256").update(evidence.text).digest("hex") !== ref.sha256) {
         packet.missingIds.push(ref.id);
         continue;
+      }
+      if (input.projectEvidence) {
+        const text = input.projectEvidence(ref, evidence.text);
+        if (!text || bytes(serialize([{ text }])) > Math.min(policy.byteBudget, 1024)) continue;
+        records.push({ text });
+        packet.selectedIds.push(frame.id);
+        packet.hydratedIds.push(ref.id);
+        break;
       }
       const record = { eventId: frame.id, ref, text: evidence.text };
       if (bytes(serialize([...records, record])) > policy.byteBudget) throw new Error("Hydration budget invariant failed");
