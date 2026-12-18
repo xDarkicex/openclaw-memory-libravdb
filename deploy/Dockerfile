@@ -7,7 +7,7 @@ RUN apk add --no-cache ca-certificates curl tzdata && \
     adduser -D -h /var/lib/libravdbd libravdb
 
 # Download daemon binary from public releases
-ARG LIBRAVDBD_VERSION=1.9.37-beta.6
+ARG LIBRAVDBD_VERSION=1.9.37
 RUN if [ "$LIBRAVDBD_VERSION" = "latest" ]; then \
         RELEASE=$(curl -fsSL https://api.github.com/repos/xDarkicex/homebrew-openclaw-libravdb-memory/releases/latest) && \
         VERSION=$(printf '%s\n' "$RELEASE" | grep tag_name | cut -d'"' -f4) && \

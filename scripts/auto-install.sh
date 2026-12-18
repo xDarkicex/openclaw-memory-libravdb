@@ -203,7 +203,7 @@ install_daemon_macos_brew() {
 install_daemon_manual() {
   local os="$1"
   local arch="$2"
-  local tag="v1.9.37-beta.6" tag_norm asset url bin_dir bin_path current current_norm
+  local tag="v1.9.37" tag_norm asset url bin_dir bin_path current current_norm
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     info "[dry-run] use ${tag} from ${REPO_OWNER_LOWER}/${TAP_REPO}"

@@ -12,7 +12,7 @@
     <a href="https://discord.gg/DWn4BpRQAS"><img src="https://img.shields.io/badge/Discord-LibraVDB-5865F2?logo=discord&logoColor=white" alt="Discord"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License"></a>
     <br>
-    <a href="https://github.com/xDarkicex/homebrew-openclaw-libravdb-memory/releases/tag/v1.9.37-beta.6"><img src="https://img.shields.io/badge/daemon-v1.9.37--beta.6-00ADD8?logo=go&logoColor=white" alt="Daemon"></a>
+    <a href="https://github.com/xDarkicex/homebrew-openclaw-libravdb-memory/releases/tag/v1.9.37"><img src="https://img.shields.io/badge/daemon-v1.9.37-00ADD8?logo=go&logoColor=white" alt="Daemon"></a>
     <img src="https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript&logoColor=white" alt="TS">
     <img src="https://img.shields.io/badge/OpenClaw-2026.3%2B-111827" alt="OC">
     <img src="https://img.shields.io/badge/K8s-ready-326CE5?logo=kubernetes&logoColor=white" alt="k8s">
@@ -74,7 +74,7 @@ New install? Start here: [Install guide](./docs/install.md).
 
 ## Install
 
-This plugin targets [libravdbd v1.9.37-beta.6](https://github.com/xDarkicex/homebrew-openclaw-libravdb-memory/releases/tag/v1.9.37-beta.6). Install the daemon first and check it with `libravdbd version` before installing the OpenClaw plugin.
+This plugin targets [libravdbd v1.9.37](https://github.com/xDarkicex/homebrew-openclaw-libravdb-memory/releases/tag/v1.9.37). Install the daemon first and check it with `libravdbd version` before installing the OpenClaw plugin.
 
 **macOS (Homebrew)**
 
