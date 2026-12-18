@@ -222,12 +222,19 @@ export function createLibraVdbMemoryTools(
                 retryable:true, hint:"Keep BOTH topics in one call. Use operation=order, corpus=all and the full original question: Which came first, our discussion of X or Y?"});
             }
             if (topics?.length === 2 && options.operation === "when" && !options.operands) options.operation = "order";
-            const key = JSON.stringify([managerCacheKey(ctx), ctx.sessionId, query, params.zone, corpus, options],
+            // Keep a trailing output instruction out of the literal first-mention topic.
+            const topic = query.replace(/^(when did we first discuss [^?]+\?)\s+(?:please\s+)?(?:give|include|provide) (?:me )?(?:the )?date(?: and (?:a )?(?:short )?quote(?: from our discussion)?)?[.!]?$/i, "$1");
+            const key = JSON.stringify([managerCacheKey(ctx), ctx.sessionId, topic, params.zone, corpus, options],
               (_, value) => typeof value === "bigint" ? value.toString() : value);
             let pending = pendingQueries.get(key);
             if (!pending) {
-              pending = manager.queryMemory(query, ctx, normalizeOptionalString(params.zone), options, corpus)
-                .finally(() => pendingQueries.delete(key));
+              const read = () => manager.queryMemory(topic, ctx, normalizeOptionalString(params.zone), options, corpus);
+              pending = read().then(response => {
+                // Concurrent ingestion can invalidate a snapshot. Re-read once from scratch.
+                const result = response as { status?: string; stop?: string };
+                return result?.status === "STATUS_INSUFFICIENT_EVIDENCE" && result.stop === "source_changed"
+                  ? read() : response;
+              }).finally(() => pendingQueries.delete(key));
               pendingQueries.set(key, pending);
             }
             const response = await pending;
@@ -238,7 +245,7 @@ export function createLibraVdbMemoryTools(
                 const log = await loggedDecisions(getClient,ctx,query,options.operation).catch(() => undefined);
                 if (log) return jsonToolResult({...log, evidence:log.evidence.slice(0, options.maxEvidence ?? 3)});
               }
-              const mention = await discussionTime(ctx, query, options, normalizeOptionalString(params.zone));
+              const mention = await discussionTime(ctx, topic, options, normalizeOptionalString(params.zone));
               if (mention) return jsonToolResult(mention);
             }
             const result = memoryOnly && response && typeof response === "object"

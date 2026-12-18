@@ -117,3 +117,18 @@ test("decision lookup accepts round limits, honors evidence budgets and preserve
   const constrained = await tool.execute("ask", {...args,kind:"episode"});
   assert.deepEqual(constrained.details,{status:"STATUS_INSUFFICIENT_EVIDENCE"});
 });
+
+test("first mention drops a formatting suffix and retries a changed snapshot once", async () => {
+  const calls: string[] = [];
+  const rpc = {
+    async status() { return {ok:true}; },
+    async queryMemory(query: string) {
+      calls.push(query);
+      return {status:"STATUS_INSUFFICIENT_EVIDENCE", stop:"source_changed"};
+    },
+  };
+  const tools = createLibraVdbMemoryTools(async () => rpc as never, {userId:"mq"} as PluginConfig, console);
+  const topic = "When did we first discuss Proposition 40?";
+  await tools.createQueryTool({sessionId:"changed"}).execute("q", {operation:"when",query:topic+" Give the date and a short quote from our discussion."});
+  assert.deepEqual(calls, [topic, topic]);
+});
