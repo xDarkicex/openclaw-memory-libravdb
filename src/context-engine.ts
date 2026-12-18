@@ -1,3 +1,4 @@
+import { isMaintenanceText, isDreamPrompt } from "./dream-routing.js";
 import { createHash, randomUUID } from "node:crypto";
 import { ContinuityCache } from "./continuity-cache.js";
 import { buildRulesContext } from "./rules.js";

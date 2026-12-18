@@ -61,3 +61,25 @@ export function resolveDreamCollection(userId: string): string {
   const namespace = validateNamespace(userId.trim());
   return validateNamespace(`${DREAM_COLLECTION_PREFIX}${namespace}`);
 }
+
+export function isDreamPrompt(text: string): boolean {
+  return /^\s*write a dream diary entry from these memory fragments:/i.test(text);
+}
+
+/** Internal maintenance turns can include copies of recent private recall. */
+export function isMaintenanceText(text: string): boolean {
+  return /^\s*(?:This is a (?:pre-compaction )?memory flush turn\b|Pre-compaction memory flush\b|Previous session continuity pointer for session\b|Skill review\. The turn above has ended|\[tool:write\]\s*\{[^\n]{0,180}flush log\b)/i.test(text);
+}
+
+export function ordinaryTurnMessages<T extends { role: string; content: string }>(messages: T[]): T[] {
+  let generating = false;
+  return messages.filter(message => {
+    if (message.role === "user") generating = false;
+    if (isDreamPrompt(message.content) || isMaintenanceText(message.content)) generating = true;
+    return !generating;
+  });
+}
+
+export function isDreamSession(key?: string): boolean {
+  return /(?:^|:)dreaming-narrative-/.test(key?.trim() ?? "");
+}
