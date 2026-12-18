@@ -4935,6 +4935,7 @@ test("preflight and user-only ingestion preserve the previous shadow batch for v
   await first.dispose();
   const engine = create();
   await engine.bootstrap(args);
+  state.snapshots.set(args.sessionId, { context: "old", sourceStartIndex: 10, boundarySignature: "stale" });
   await engine.assemble({ ...args, prompt: "", tokenBudget: 4000 });
   client.afterTurnResponse = { ok: true, turnCount: 2, predictions: [] };
   const next = { ...args, messages: [makeMessage("user", "next question")] };
