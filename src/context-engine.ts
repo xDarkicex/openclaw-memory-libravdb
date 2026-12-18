@@ -2367,10 +2367,19 @@ export function buildContextEngineFactory(
     return false;
   }
 
+  // A new prompt projection invalidates unverified text, but does not
+  // invalidate independently versioned records. Reset/end still clear both.
+  function discardUnverifiedPredictions(sessionId: string) {
+    const pending = predictiveContextCache.get(sessionId);
+    if (pending && !pending.predictions.every(p => p.recordVersion && p.expiresAtMs)) {
+      predictiveContextCache.delete(sessionId);
+    }
+  }
+
   function activateCompactedProjection(sessionId: string, source: "compact" | "assemble"): void {
     const wasActive = compactedProjectionSessions.has(sessionId);
     compactedProjectionSessions.add(sessionId);
-    predictiveContextCache.delete(sessionId);
+    discardUnverifiedPredictions(sessionId);
     turnSignatures.delete(sessionId);
     postToolRecallCache.delete(sessionId);
     turnCache.invalidateSession(sessionId);
@@ -2394,7 +2403,7 @@ export function buildContextEngineFactory(
       compactedProjectionState.snapshots.has(sessionId);
     compactedProjectionSessions.delete(sessionId);
     compactedProjectionState.snapshots.delete(sessionId);
-    predictiveContextCache.delete(sessionId);
+    discardUnverifiedPredictions(sessionId);
     turnSignatures.delete(sessionId);
     postToolRecallCache.delete(sessionId);
     turnCache.invalidateSession(sessionId);
@@ -3129,10 +3138,7 @@ export function buildContextEngineFactory(
       excludedSessionIds.delete(sessionId);
       // Bootstrap also runs between logical turns. Retain only witnesses
       // requiring fresh daemon validation, never legacy unversioned items.
-      const pending = predictiveContextCache.get(sessionId);
-      if (pending && !pending.predictions.every(p => p.recordVersion && p.expiresAtMs)) {
-        predictiveContextCache.delete(sessionId);
-      }
+      discardUnverifiedPredictions(sessionId);
       turnSignatures.delete(sessionId);
       postToolRecallCache.delete(sessionId);
       turnCache.invalidateSession(sessionId);
@@ -3231,7 +3237,10 @@ export function buildContextEngineFactory(
             cachedCompactedProjection.sourceStartIndex,
           ) !== cachedCompactedProjection.boundarySignature
         ) {
+          discardUnverifiedPredictions(sessionId);
+          const pending = predictiveContextCache.get(sessionId);
           clearCompactedProjectionState(compactedProjectionState, sessionId);
+          if (pending) predictiveContextCache.set(sessionId, pending);
           assembleLifecycleToken = getProjectionLifecycleToken(sessionId);
           assembleProjectionToken = getProjectionToken(sessionId);
           cachedCompactedProjection = undefined;
