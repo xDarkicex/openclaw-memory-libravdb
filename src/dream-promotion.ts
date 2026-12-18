@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { getHashBackendName, hashBytes } from "./markdown-hash.js";
+import { isDreamPrompt } from "./dream-routing.js";
 import { formatError } from "./format-error.js";
 import { createMarkdownFenceTracker } from "./markdown-fence.js";
 import type { LoggerLike, PluginConfig } from "./types.js";
@@ -452,6 +453,22 @@ export function parseDreamPromotionCandidates(text: string): DreamPromotionCandi
   const lines = text.split("\n");
   const isFencedLine = createMarkdownFenceTracker();
   let activeSection = "";
+  let diaryStart = -1;
+  const seen = new Set<string>();
+  function finishEntry(end: number) {
+    const block = lines.slice(diaryStart, end).join("\n")
+      .replace(/<!--[^]*?-->/g, "").trim();
+    const match = /^\*([^*\n]+)\*\s*\n([^]*)$/.exec(block);
+    if (!match) return;
+    const body = match[2]!.trim();
+    if (!body || isDreamPrompt(body) || seen.has(body) ||
+        body === "A memory trace surfaced, but details were unavailable in this run.") return;
+    seen.add(body);
+    candidates.push({
+      text: `*${match[1]}*\n${body}`, section: "openclaw:diary",
+      line: diaryStart + 1, score: 0, recallCount: 0, uniqueQueries: 0,
+    });
+  }
 
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index] ?? "";
@@ -460,6 +477,19 @@ export function parseDreamPromotionCandidates(text: string): DreamPromotionCandi
       continue;
     }
 
+    const marker = trimmed.trimEnd();
+    if (marker === "<!-- openclaw:dreaming:diary:start -->") {
+      diaryStart = index + 1;
+      activeSection = "";
+      continue;
+    }
+    if (diaryStart >= 0) {
+      if (marker === "---" || marker === "<!-- openclaw:dreaming:diary:end -->") {
+        finishEntry(index);
+        diaryStart = marker === "---" ? index + 1 : -1;
+      }
+      continue;
+    }
     const heading = parseHeading(trimmed);
     if (heading !== null) {
       activeSection = heading;

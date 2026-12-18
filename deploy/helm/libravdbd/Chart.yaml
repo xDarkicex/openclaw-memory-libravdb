@@ -2,8 +2,8 @@ apiVersion: v2
 name: libravdbd
 description: LibraVDB memory kernel — vector search, causal graph reasoning, cognitive identity tracking
 type: application
-version: 1.9.3
-appVersion: "1.9.3"
+version: 1.9.37-beta.6
+appVersion: "1.9.37-beta.6"
 keywords:
   - vector-database
   - memory

@@ -75,7 +75,7 @@ test("agent identity falls back to agentId but an explicit session key takes pre
 
 test("excluded agents receive no memory tool factories, while allowed agents retain all tools", t => {
   const { calls, factories } = setup(t);
-  assert.equal(factories.length, 14);
+  assert.equal(factories.length, 16);
   for (const factory of factories) {
     assert.equal(typeof factory, "function");
     if (typeof factory !== "function") continue;

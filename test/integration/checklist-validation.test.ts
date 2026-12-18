@@ -21,7 +21,10 @@ test("manifest and package metadata satisfy checklist structure", async () => {
   assert.equal(manifest.version, pkg.version);
   assert.deepEqual(manifest.contracts.tools, [
     "libravdb_memory_search",
+    "libravdb_memory_query",
     "libravdb_memory_get",
+    "libra_agent_note",
+    "libra_agent_note_search",
     "memory_describe",
     "memory_expand",
     "memory_grep",

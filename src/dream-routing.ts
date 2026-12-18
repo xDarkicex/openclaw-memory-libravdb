@@ -2,13 +2,23 @@ import { validateNamespace } from "./memory-scopes.js";
 
 const DREAM_COLLECTION_PREFIX = "dream:";
 
+const diaryLookup = /^\s*(?:which\s+(?:of\s+)?(?:(?:my|your|our|the)\s+)?dreams?\b(?:\s+(?:was|were|is|are))?(?:\s+about)?|what\s+did\s+(?:you|i)\s+dream\s+about\b|dream\s+(?:diary|journal)\b)\s*/i;
+
+/** Return the topic for direct diary lookups, preserving broad recall prompts. */
+export function diarySearchText(query: string): string | undefined {
+  if (!diaryLookup.test(query)) return undefined;
+  const topic = query.replace(diaryLookup, "").replace(/^the\s+/i, "").replace(/[?!.]+$/, "").trim();
+  return topic || query;
+}
+
 const DREAM_PATTERN_RULES: Array<{ label: string; patterns: RegExp[] }> = [
   {
     label: "dream",
     patterns: [
+      diaryLookup,
       // Direct questions about dreams / dreaming (memory-recall intent)
       /\btell\s+me\s+about\s+(?:your\s+)?dreams?\b/i,
-      /\bwhat\s+did\s+i\s+dream\s+about\b/i,
+      /\bwhat\s+did\s+(?:i|you)\s+dream\s+about\b/i,
       /\bwhat\s+was\s+i\s+dreaming\s+about\b/i,
       /\b(?:do\s+you\s+)?remember\s+(?:\w+\s+)?(?:the\s+)?dreams?\b/i,
       /\brecall\s+(?:\w+\s+)?(?:the\s+)?dreams?\b/i,
@@ -60,4 +70,26 @@ export function detectDreamQuerySignal(queryText: string): DreamQuerySignal {
 export function resolveDreamCollection(userId: string): string {
   const namespace = validateNamespace(userId.trim());
   return validateNamespace(`${DREAM_COLLECTION_PREFIX}${namespace}`);
+}
+
+export function isDreamPrompt(text: string): boolean {
+  return /^\s*write a dream diary entry from these memory fragments:/i.test(text);
+}
+
+/** Internal maintenance turns can include copies of recent private recall. */
+export function isMaintenanceText(text: string): boolean {
+  return /^\s*(?:This is a (?:pre-compaction )?memory flush turn\b|Pre-compaction memory flush\b|Previous session continuity pointer for session\b|Skill review\. The turn above has ended|\[tool:write\]\s*\{[^\n]{0,180}flush log\b)/i.test(text);
+}
+
+export function ordinaryTurnMessages<T extends { role: string; content: string }>(messages: T[]): T[] {
+  let generating = false;
+  return messages.filter(message => {
+    if (message.role === "user") generating = false;
+    if (isDreamPrompt(message.content) || isMaintenanceText(message.content)) generating = true;
+    return !generating;
+  });
+}
+
+export function isDreamSession(key?: string): boolean {
+  return /(?:^|:)dreaming-narrative-/.test(key?.trim() ?? "");
 }

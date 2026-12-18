@@ -126,47 +126,6 @@ daemon_asset_name() {
   esac
 }
 
-latest_release_tag() {
-  local api_url="https://api.github.com/repos/${REPO_OWNER_LOWER}/${TAP_REPO}/releases/latest"
-  local had_xtrace=0
-  local response
-  local header_file
-
-  # Prevent token leakage when --debug (set -x) is enabled.
-  case "$-" in
-    *x*)
-      had_xtrace=1
-      set +x
-      ;;
-  esac
-
-  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    header_file="$(mktemp)"
-    TMP_FILES+=("$header_file")
-    chmod 600 "$header_file"
-    printf 'Authorization: Bearer %s\n' "${GITHUB_TOKEN}" > "$header_file"
-    if ! response="$(curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 30 \
-      -H "Accept: application/vnd.github+json" \
-      -H "@${header_file}" \
-      "$api_url")"; then
-      [[ "$had_xtrace" -eq 1 ]] && set -x
-      return 1
-    fi
-  else
-    if ! response="$(curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 30 \
-      -H "Accept: application/vnd.github+json" \
-      "$api_url")"; then
-      [[ "$had_xtrace" -eq 1 ]] && set -x
-      return 1
-    fi
-  fi
-
-  if [[ "$had_xtrace" -eq 1 ]]; then
-    set -x
-  fi
-  printf '%s' "$response" | jq -re '.tag_name'
-}
-
 sha256_file() {
   local file="$1"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -244,20 +203,16 @@ install_daemon_macos_brew() {
 install_daemon_manual() {
   local os="$1"
   local arch="$2"
-  local tag tag_norm asset url bin_dir bin_path current current_norm
+  local tag="v1.9.37-beta.6" tag_norm asset url bin_dir bin_path current current_norm
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    info "[dry-run] resolve latest release tag from ${REPO_OWNER_LOWER}/${TAP_REPO}"
+    info "[dry-run] use ${tag} from ${REPO_OWNER_LOWER}/${TAP_REPO}"
     info "[dry-run] download daemon asset for ${os}/${arch} into ~/.local/bin/libravdbd"
     info "[dry-run] verify checksum and mark daemon executable"
     return 0
   fi
 
   asset="$(daemon_asset_name "$os" "$arch")" || die "No published daemon asset for ${os}/${arch}"
-  if ! tag="$(latest_release_tag)"; then
-    die "Unable to detect latest daemon release tag from ${REPO_OWNER_LOWER}/${TAP_REPO}. Check network access and rerun."
-  fi
-  [[ -n "$tag" ]] || die "Unable to detect latest daemon release tag from ${REPO_OWNER_LOWER}/${TAP_REPO}. Check network access and rerun."
   tag_norm="${tag#v}"
   url="${DAEMON_RELEASE_BASE}/${tag}/${asset}"
 
@@ -266,7 +221,7 @@ install_daemon_manual() {
   mkdir -p "$bin_dir"
 
   if [[ -x "$bin_path" ]]; then
-    current="$("$bin_path" --version 2>/dev/null | grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+    current="$( { "$bin_path" version 2>/dev/null || "$bin_path" --version 2>/dev/null; } | grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+(-[[:alnum:].-]+)?' | head -1 || true)"
     current_norm="${current#v}"
     if [[ -n "$current_norm" && "$current_norm" == "$tag_norm" ]]; then
       info "libravdbd ${tag} already installed at ${bin_path}; skipping manual daemon download."
@@ -568,7 +523,7 @@ print_summary() {
   fi
   daemon_bin="$(command -v libravdbd || true)"
   if [[ -n "$daemon_bin" ]]; then
-    daemon_version="$(libravdbd --version 2>/dev/null | head -1 || echo unknown)"
+    daemon_version="$( { libravdbd version 2>/dev/null || libravdbd --version 2>/dev/null; } | head -1 || echo unknown)"
   fi
   cat <<EOF
 

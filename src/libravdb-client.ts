@@ -1,3 +1,4 @@
+import { TenantSearch } from "./tenant-search.js";
 import { createPromiseClient } from "@connectrpc/connect";
 import type { CallOptions, Interceptor } from "@connectrpc/connect";
 import type { PartialMessage } from "@bufbuild/protobuf";
@@ -7,7 +8,7 @@ import { createHmac } from "node:crypto";
 import fs from "node:fs";
 import type { LoggerLike } from "./types.js";
 import { formatError } from "./format-error.js";
-import { decodeRecordReference, encodeRecordReference, searchResultKey, type RoutedSearchResult } from "./record-reference.js";
+import { decodeRecordReference, encodeRecordReference, type RoutedSearchResult } from "./record-reference.js";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -38,6 +39,9 @@ import type {
   IngestMarkdownDocumentResponse,
   IngestMessageKernelRequest,
   IngestMessageKernelResponse,
+  EnsureCollectionsRequest,
+  InsertTextRequest,
+  DeleteRequest,
   ListByMetaRequest,
   ListByMetaResponse,
   ListCollectionRequest,
@@ -69,6 +73,25 @@ import type {
   GetUserCardRequest,
   GetUserCardResponse,
 } from "@xdarkicex/libravdb-contracts";
+
+export interface QueryOptions {
+  referenceTime?: string;
+  operation?: string;
+  operands?: Record<string, string>;
+  unit?: string;
+  domain?: string;
+  predicate?: string;
+  maxEvidence?: number;
+  maxRounds?: number;
+  kind?: string;
+  signals?: string[];
+  constraints?: Array<{op: string; left: string; right: string}>;
+  history?: {keys: string[]; left?: QueryCut; right?: QueryCut; from?: string; until?: string};
+}
+export interface QueryCut {
+  knowledge?: {case: "knownLsn"; value: bigint} | {case: "knownAt"; value: string};
+  validAt?: string;
+}
 
 export interface LibravDBClientOptions {
   endpoint?: string;
@@ -280,6 +303,7 @@ export class LibravDBClient {
   private closed = false;
   private tenantKey: string | undefined;
   private readTenants: string[] = [];
+  private readonly tenantSearch = new TenantSearch();
 
   constructor(options: LibravDBClientOptions = {}) {
     this.secret = options.secret ?? loadSecretFromEnv();
@@ -476,53 +500,78 @@ export class LibravDBClient {
 
   // ── Search / query ───────────────────────────────────────────────
 
-  async searchText(req: PartialMessage<SearchTextRequest>): Promise<SearchTextResponse> {
+  async queryMemory(query: string, collections: string[], zone?: string, options: QueryOptions = {}): Promise<unknown> {
     this.guardOpen();
-    return this.client.searchText(req);
+    if (!collections.length || this.readTenants.some(t => t !== this.tenantKey)) {
+      throw new Error("Temporal query requires a single authorized scope.");
+    }
+    // The released contracts may predate this optional RPC.
+    const client = this.client as typeof this.client & {
+      queryMemory?: (request: {query: string; collections: string[]; zone?: string}) =>
+        Promise<{toJson(): unknown}>;
+    };
+    if (!client.queryMemory) throw new Error("Temporal query unavailable.");
+    const response = await client.queryMemory({...options, query, collections, ...(zone ? {zone} : {})});
+    return response.toJson();
+  }
+
+  private readonly mentionPages = new Set<string>();
+  async insertMentionPage(collection:string,id:string,text:string) {
+    this.guardOpen();
+    const key=collection+":"+id;
+    if (this.mentionPages.has(key)) return;
+    const result=await this.client.insertText({collection:"_internal:mentions:"+collection,id,text});
+    if (!result.ok) throw new Error("Mention ingestion unavailable");
+    if (this.mentionPages.size >= 256) this.mentionPages.clear();
+    this.mentionPages.add(key);
+  }
+
+  async insertAgentNote(id: string, text: string, metadata: Record<string, unknown>) {
+    this.guardOpen();
+    const result = await this.client.insertText({
+      collection: "agent_notes", id, text, metadataJson: new TextEncoder().encode(JSON.stringify(metadata)),
+    });
+    if (!result.ok) throw new Error("Note write rejected");
+  }
+
+  async searchText(req: PartialMessage<SearchTextRequest>, opts?: CallOptions): Promise<SearchTextResponse> {
+    this.guardOpen();
+    return this.client.searchText(req, opts);
+  }
+
+  async ensureCollections(req: PartialMessage<EnsureCollectionsRequest>, opts?: CallOptions) {
+    this.guardOpen();
+    return this.client.ensureCollections(req, opts);
+  }
+
+  async insertText(req: PartialMessage<InsertTextRequest>, opts?: CallOptions) {
+    this.guardOpen();
+    return this.client.insertText(req, opts);
+  }
+
+  async deleteText(req: PartialMessage<DeleteRequest>, opts?: CallOptions) {
+    this.guardOpen();
+    return this.client.delete(req, opts);
   }
 
   async searchTextCollections(
     req: PartialMessage<SearchTextCollectionsRequest>,
+    opts?: Pick<CallOptions, "signal">,
   ): Promise<SearchTextResponse> {
     this.guardOpen();
     if (this.readTenants.length === 0) {
-      return this.client.searchTextCollections(req);
+      return this.client.searchTextCollections(req, opts);
     }
-    // Fan-out must not retarget concurrent writes or restore a stale default.
-    // Bind the tenant to each read request and snapshot this search's access list.
-    const readTenants = [...this.readTenants];
-    const allResults: SearchTextResponse["results"] = [];
-    const seen = new Set<string>();
-    let succeeded = false;
-    let firstError: unknown;
-    for (const t of readTenants) {
-      try {
-        const resp = await this.client.searchTextCollections(req, {
-          headers: { "libravdb-tenant-key": t },
-        });
-        succeeded = true;
-        for (const r of resp.results ?? []) {
-          const dedupeKey = searchResultKey(r, t);
-          if (!seen.has(dedupeKey)) {
-            seen.add(dedupeKey);
-            allResults.push(r);
-          }
-        }
-      } catch (error) {
-        firstError ??= error;
-      }
-    }
-    if (!succeeded) {
-      throw firstError;
-    }
-    allResults.sort((left, right) => right.score - left.score);
-    const results = req.k && req.k > 0 ? allResults.slice(0, req.k) : allResults;
-    return { results } as SearchTextResponse;
+    return this.tenantSearch.search(this.readTenants, req.k, tenant =>
+      this.client.searchTextCollections(req, {
+        ...opts,
+        headers: { "libravdb-tenant-key": tenant },
+      }), opts?.signal);
   }
 
-  async listCollection(req: PartialMessage<ListCollectionRequest>): Promise<ListCollectionResponse> {
+  async listCollection(req: PartialMessage<ListCollectionRequest>, opts?: CallOptions): Promise<ListCollectionResponse> {
     this.guardOpen();
-    return this.client.listCollection(req);
+    return this.client.listCollection(req, opts);
   }
 
   // ── Memory ───────────────────────────────────────────────────────
@@ -601,8 +650,19 @@ export class LibravDBClient {
     return this.client.summarizeMessages(req, opts);
   }
 
+  async observeMemoryRead(path: string, version: bigint): Promise<void> {
+    const ref = decodeRecordReference(path);
+    if (!ref?.collection || ref.tenant !== (this.tenantKey ?? "") || !version || version <= 0n) return;
+    this.guardOpen();
+    await this.client.bumpAccessCounts(
+      { updates: [{ collection: ref.collection, ids: [ref.id] }] },
+      { headers: { "libravdb-read-version": version.toString(), "libravdb-tenant-key": ref.tenant }, timeoutMs: 1000 },
+    );
+  }
+
   async expandSummary(
     req: PartialMessage<ExpandSummaryRequest>,
+    opts?: Pick<CallOptions, "signal">,
   ): Promise<ExpandSummaryResponse> {
     this.guardOpen();
     const graphMode = Boolean(req.recordId);
@@ -625,7 +685,7 @@ export class LibravDBClient {
     }
     const response = await this.client.expandSummary(
       routed,
-      tenant ? { headers: { "libravdb-tenant-key": tenant } } : undefined,
+      tenant ? { ...opts, headers: { "libravdb-tenant-key": tenant } } : opts,
     );
     if (reference) {
       // Graph edges stay within the source tenant. Their collections are not
@@ -676,16 +736,18 @@ export class LibravDBClient {
 
   async getUserCard(
     req: PartialMessage<GetUserCardRequest>,
+    opts?: Pick<CallOptions, "signal">,
   ): Promise<GetUserCardResponse> {
     this.guardOpen();
-    return this.client.getUserCard(req);
+    return this.client.getUserCard(req, opts);
   }
 
   async listByMeta(
     req: PartialMessage<ListByMetaRequest>,
+    opts?: CallOptions,
   ): Promise<ListByMetaResponse> {
     this.guardOpen();
-    return this.client.listByMeta(req);
+    return this.client.listByMeta(req, opts);
   }
 
   close(): void {

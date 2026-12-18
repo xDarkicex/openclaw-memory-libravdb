@@ -1,9 +1,10 @@
+import { discussionScope,mentionTopics,queryMentions } from "./mention-index.js";
 import type { ClientGetter, ClientScope } from "./plugin-runtime.js";
 import { createAgentExclusionGuard } from "./agent-exclusion.js";
-import type { LibravDBClient } from "./libravdb-client.js";
+import type { LibravDBClient, QueryOptions } from "./libravdb-client.js";
 import { resolveDurableNamespace, resolveUserCollection } from "./memory-scopes.js";
 import { resolveIdentity } from "./identity.js";
-import { detectDreamQuerySignal, resolveDreamCollection } from "./dream-routing.js";
+import { diarySearchText, isMaintenanceText, isDreamPrompt, detectDreamQuerySignal, resolveDreamCollection } from "./dream-routing.js";
 import type { PluginConfig, LoggerLike } from "./types.js";
 import type { SearchResult as ProtoSearchResult } from "@xdarkicex/libravdb-contracts";
 import { searchResultKey, searchResultPath, type RoutedSearchResult } from "./record-reference.js";
@@ -72,7 +73,7 @@ function createMemorySearchManager(
 ) {
   let cachedStatus = initialStatus;
   let cachedIdentityUserId: string | null = null;
-  const returnedSearchPaths = new Map<string, string>();
+  const returnedSearchPaths = new Map<string, { text: string; onRead?: () => void }>();
 
   function getResolvedUserId(sessionKey: string | undefined): string {
     if (cachedIdentityUserId !== null) return cachedIdentityUserId;
@@ -85,6 +86,30 @@ function createMemorySearchManager(
   }
 
   return {
+    async queryMemory(query: string, scope: ClientScope, zone?: string, options: QueryOptions = {}, corpus: "all" | "memory" | "sessions" = "all", allowDiscussion = false) {
+      const userId = resolveDurableNamespace({
+        userId: getResolvedUserId(scope.sessionKey),
+        sessionKey: scope.sessionKey,
+        agentId: scope.agentId ?? defaults.agentId,
+        fallback: scope.sessionId ? "session:" + scope.sessionId : undefined,
+      });
+      let collections = resolveSearchCollections(cfg, userId, scope.sessionId, corpus);
+      const personalCount = options.operation === "count" || /^how many projects did i lead\??$/i.test(query.trim());
+      if ((options.history || personalCount) && corpus !== "sessions") {
+        collections = collections.filter(name => name === resolveUserCollection(userId));
+      }
+      // QueryMemory accepts a single tenant. Keep ordinary search fan-out separate.
+      const client = await getClient({ ...scope, primaryOnly: true });
+      const topics = mentionTopics(query);
+      if (allowDiscussion && topics && discussionScope(scope) && collections.includes(resolveUserCollection(userId)) &&
+          ["auto",topics.length===2?"order":"when"].includes(options.operation ?? "auto") &&
+          Object.keys(options).every(k=>["operation","maxRounds","maxEvidence"].includes(k))) {
+        const result = await queryMentions(client,resolveUserCollection(userId),query,topics,zone,options)
+          .catch(() => undefined);
+        if (result?.status==="STATUS_RESOLVED") return result;
+      }
+      return client.queryMemory(query, collections, zone, options);
+    },
     async search(queryOrParams: string | MemorySearchParams = {}, opts: MemorySearchParams = {}) {
       const stringCall = typeof queryOrParams === "string";
       const params = stringCall
@@ -131,7 +156,11 @@ function createMemorySearchManager(
       const dreamCollection = dreamQuery.active && cfg.crossSessionRecall !== false && searchCorpus !== "sessions"
         ? resolveDreamCollection(userId)
         : undefined;
-      const normalSearch = searchResolvedCollections(
+      const diaryTopic = dreamQuery.active ? diarySearchText(queryText) : undefined;
+      if (diaryTopic && !dreamCollection) return [];
+      const rankByTopic = diaryTopic && diaryTopic !== queryText;
+      const candidateCount = rankByTopic ? Math.max(k, 24) : k;
+      const normalSearch = diaryTopic ? Promise.resolve({ results: [] }) : searchResolvedCollections(
         client,
         cfg,
         userId,
@@ -148,26 +177,42 @@ function createMemorySearchManager(
               normalSearch,
               client.searchText({
                 collection: dreamCollection,
-                text: queryText,
-                k,
+                text: diaryTopic ?? queryText,
+                k: candidateCount,
                 kind: params.kind || undefined,
                 signals: params.signals && params.signals.length > 0 ? params.signals : undefined,
               }),
             ]),
-            k,
+            candidateCount,
           )
         : await normalSearch;
-      const filteredResults =
+      let filteredResults =
         minScore === undefined
           ? result.results
           : result.results.filter((item) => item.score >= minScore);
 
+      // Prefer diary entries containing topic words, keeping semantic order for ties.
+      if (rankByTopic) {
+        const terms = new Set(diaryTopic.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu));
+        const ranked = filteredResults.map(item => {
+          const words = new Set(resolveSearchResultText(item).toLowerCase().match(/[\p{L}\p{N}]+/gu));
+          const matches = [...terms].filter(term => words.has(term) || words.has(term + "s")).length;
+          return { item, matches };
+        });
+        ranked.sort((a, b) => b.matches - a.matches);
+        filteredResults = ranked.slice(0, k).map(entry => entry.item);
+      }
+
       // Both host string calls and plugin object calls use OpenClaw memory hits.
-      const memoryResults = filteredResults.map((item) => {
+      const memoryResults = filteredResults.flatMap((item) => {
         const meta = parseMetadataJson(item);
         const relPath = searchResultPath(item);
         const text = resolveSearchResultText(item, meta);
-        returnedSearchPaths.set(relPath, text);
+        if (isDreamPrompt(text) || isMaintenanceText(text)) return [];
+        returnedSearchPaths.set(relPath, {
+          text,
+          onRead: () => { void client.observeMemoryRead?.(relPath, item.version).catch(() => {}); },
+        });
         return toMemorySearchResult(item, meta, text);
       });
       return memoryResults;
@@ -179,8 +224,13 @@ function createMemorySearchManager(
       }
       const fromLine = Math.max(1, params.from ?? 1);
       const lineCount = Math.max(1, params.lines ?? 200);
-      const lines = cachedText.split("\n");
+      const lines = cachedText.text.split("\n");
       const text = lines.slice(fromLine - 1, fromLine - 1 + lineCount).join("\n");
+      // At most one observation per returned hit, even on paginated reads.
+      if (text.trim() && cachedText.onRead) {
+        cachedText.onRead();
+        cachedText.onRead = undefined;
+      }
       return {
         text,
         path: params.relPath,
@@ -349,7 +399,17 @@ function toMemorySearchResult(
   text = resolveSearchResultText(item, meta),
 ) {
   const collection = typeof meta.collection === "string" ? meta.collection : "memory";
+  const kind = typeof meta.memory_kind === "string" ? meta.memory_kind : undefined;
+  const signals = stringArrayFromMeta(meta, "memory_signals");
+  const causedBy = stringArrayFromMeta(meta, "why_ids");
+  const leadsTo = stringArrayFromMeta(meta, "how_ids");
+  const timestamp = metaTimestamp(meta);
   return {
+    ...(kind ? { kind } : {}),
+    ...(signals ? { signals } : {}),
+    ...(causedBy ? { caused_by: causedBy } : {}),
+    ...(leadsTo ? { leads_to: leadsTo } : {}),
+    ...(timestamp ? { timestamp } : {}),
     path: searchResultPath(item),
     ...(item.sourceTenant === undefined ? {} : { recordId: searchResultPath(item) }),
     startLine: 1,
@@ -409,4 +469,35 @@ function normalizePositiveInteger(...values: Array<number | undefined>): number 
 
 function normalizeNumber(value: number | undefined): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function stringArrayFromMeta(meta: Record<string, unknown>, key: string): string[] | undefined {
+  const raw = meta[key];
+  if (Array.isArray(raw)) {
+    const filtered = raw.filter((v): v is string => typeof v === "string");
+    return filtered.length > 0 ? filtered : undefined;
+  }
+  return undefined;
+}
+
+function toSafeISOString(ms: number): string | undefined {
+  try {
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return undefined;
+    return d.toISOString();
+  } catch {
+    return undefined;
+  }
+}
+
+function metaTimestamp(meta: Record<string, unknown>): string | undefined {
+  const ts = meta.ts ?? meta.created_at ?? meta.ingested_at ?? meta.timestamp;
+  if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+    return toSafeISOString(ts);
+  }
+  if (typeof ts === "string" && ts.length > 0) {
+    const parsed = Date.parse(ts);
+    if (!Number.isNaN(parsed)) return toSafeISOString(parsed);
+  }
+  return undefined;
 }

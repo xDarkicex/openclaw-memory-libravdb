@@ -305,6 +305,11 @@ test("memory runtime bridge falls back to metadata text when search result text 
           metadataJson: new TextEncoder().encode(JSON.stringify({
             collection: "session:s1",
             text: metadataText,
+            why_ids: ["parent", false],
+            how_ids: ["child"],
+            memory_kind: "decision",
+            memory_signals: ["temporal"],
+            ts: 1700000000000,
           })),
         },
       ],
@@ -321,6 +326,10 @@ test("memory runtime bridge falls back to metadata text when search result text 
   }>;
   assert.equal(result.length, 1);
   assert.equal(result[0]?.snippet, metadataText);
+  assert.deepEqual(result[0], {
+    ...result[0], caused_by: ["parent"], leads_to: ["child"], kind: "decision",
+    signals: ["temporal"], timestamp: "2023-11-14T22:13:20.000Z",
+  });
   assert.equal(result[0]?.source, "sessions");
 
   const loaded = await manager.readFile({ relPath: result[0]?.path ?? "", from: 1, lines: 20 });
@@ -501,4 +510,52 @@ test("memory runtime bridge exposes cached status and keeps legacy helpers deleg
   assert.deepEqual(ingest, { ingested: false, delegatedToContextEngine: true });
   assert.deepEqual(sync, { synced: true, delegatedToContextEngine: true });
   assert.deepEqual(probe, { ok: true });
+});
+
+test("direct diary lookups search only the scoped diary by topic", async () => {
+  const rpc = new FakeRpc();
+  const { manager } = await buildMemoryRuntimeBridge(async () => rpc as never, {}).getMemorySearchManager();
+  assert.ok(manager);
+  for (const query of ["Which of my dreams was about the locust swarm?", "dream diary locust swarm"]) {
+    await manager.search({ query, userId: "u1" });
+  }
+  assert.deepEqual(rpc.calls.filter(c => c.method.startsWith("search")).map(c => [c.params.collection, c.params.text]),
+    [["dream:u1", "locust swarm"], ["dream:u1", "locust swarm"]]);
+});
+
+test("direct diary lookups never fall back to unrelated records when scoped out", async () => {
+  const rpc = new FakeRpc();
+  const { manager } = await buildMemoryRuntimeBridge(async () => rpc as never, { crossSessionRecall: false }).getMemorySearchManager();
+  assert.ok(manager);
+  assert.deepEqual(await manager.search({ query: "Which dream was about rain?", userId: "u1" }), []);
+  assert.equal(rpc.calls.some(c => c.method.startsWith("search")), false);
+});
+
+test("direct diary topic matches outrank generic entries before applying the result limit", async () => {
+  const rpc = new FakeRpc();
+  rpc.searchText = async params => ({ results: [
+    { id: "a", text: "a swarm of bees", score: 0.95, metadata: { collection: String(params.collection) } },
+    { id: "b", text: "a swarm of locusts", score: 0.85, metadata: { collection: String(params.collection) } },
+  ] });
+  const { manager } = await buildMemoryRuntimeBridge(async () => rpc as never, {}).getMemorySearchManager();
+  assert.ok(manager);
+  const hits = await manager.search({ query: "Which dream was about a locust swarm?", userId: "u1", limit: 1 });
+  assert.ok(Array.isArray(hits));
+  assert.deepEqual(hits.map(hit => hit.snippet), ["a swarm of locusts"]);
+});
+
+test("only the first nonempty read of a returned result reports use", async () => {
+  const reads: string[] = [];
+  const rpc = Object.assign(new FakeRpc(), {
+    async observeMemoryRead(path: string) { reads.push(path); },
+  });
+  const bridge = buildMemoryRuntimeBridge(async () => rpc as never, {});
+  const { manager } = await bridge.getMemorySearchManager();
+  assert.ok(manager);
+  const results = await manager.search({ query: "find prior context", userId: "u1" }) as Array<{ path: string }>;
+  const relPath = results[0]!.path;
+  assert.equal(reads.length, 0);
+  await manager.readFile({ relPath });
+  await manager.readFile({ relPath });
+  assert.deepEqual(reads, [relPath]);
 });

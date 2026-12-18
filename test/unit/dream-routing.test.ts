@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { detectDreamQuerySignal, resolveDreamCollection } from "../../src/dream-routing.js";
+import { isDreamSession, ordinaryTurnMessages, detectDreamQuerySignal, resolveDreamCollection } from "../../src/dream-routing.js";
 
 test("dream routing detects explicit dream phrasing", () => {
   assert.equal(detectDreamQuerySignal("tell me about your dreams from last week").active, true);
@@ -65,4 +65,24 @@ test("dream routing resolves the dedicated dream collection name", () => {
   assert.throws(() => resolveDreamCollection(""), /Invalid collection namespace/);
   assert.throws(() => resolveDreamCollection("has spaces"), /Invalid collection namespace/);
   assert.throws(() => resolveDreamCollection("a".repeat(123)), /Invalid collection namespace/);
+});
+
+test("dream recall keeps the diary separate from generator turns", () => {
+  assert.equal(isDreamSession("agent:main:dreaming-narrative-rem-123"), true);
+  assert.equal(isDreamSession("agent:main:telegram"), false);
+  assert.equal(detectDreamQuerySignal("What did you dream about?").active, true);
+  const prompt = { role: "user", content: " Write a dream diary entry from these memory fragments:\nwealth tax" };
+  const next = { role: "user", content: "What about the wealth tax?" };
+  assert.deepEqual(ordinaryTurnMessages([prompt, prompt, { role: "assistant", content: "diary" }, next]), [next]);
+});
+
+test("maintenance turns stay out of ordinary recall without masking user discussions", () => {
+  const question = { role: "user", content: "How does the memory flush turn work?" };
+  assert.deepEqual(ordinaryTurnMessages([
+    { role: "user", content: "Pre-compaction memory flush. Store durable memories." },
+    { role: "assistant", content: "copy of previous search" },
+    question,
+    { role: "assistant", content: "This is a memory flush turn. I need to append a summary." },
+    { role: "assistant", content: "NO_REPLY" },
+  ]), [question]);
 });

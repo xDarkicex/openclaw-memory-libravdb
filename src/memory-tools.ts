@@ -1,3 +1,7 @@
+import { discussionOperands } from "./discussion-terms.js";
+import { loggedDecisions } from "./agent-notes.js";
+import { discussionTime } from "./discussion-time.js";
+import { parseQueryOptions, querySchema } from "./query-options.js";
 import type { ClientGetter } from "./plugin-runtime.js";
 import { formatError } from "./format-error.js";
 import { buildMemoryRuntimeBridge } from "./memory-runtime.js";
@@ -68,7 +72,7 @@ const MEMORY_SEARCH_SCHEMA = {
   properties: {
     query: {
       type: "string",
-      description: "Semantic recall query for prior work, preferences, decisions, dates, people, todos, or session context.",
+      description: "Semantic recall query for prior work, preferences, decisions, dates, people, todos, or session context. For a dream lookup use the original question verbatim or prefix the topic with dream diary. Bare keywords search ordinary records.",
     },
     maxResults: {
       type: "number",
@@ -134,6 +138,7 @@ export function createLibraVdbMemoryTools(
   logger: LoggerLike = console,
 ) {
   const bridge = buildMemoryRuntimeBridge(getClient, cfg);
+  const pendingQueries = new Map<string, Promise<unknown>>();
   const managers = new Map<string, Promise<MemorySearchManager>>();
 
   // Short-lived search dedup: blocks rapid repeated searches while avoiding
@@ -190,12 +195,87 @@ export function createLibraVdbMemoryTools(
   }
 
   return {
+    createQueryTool(ctx: MemoryToolContext = {}): AgentTool {
+      const memoryOnly = process.env.LIBRAVDB_QUERY_MEMORY_ONLY === "1";
+      return {
+        name: "libravdb_memory_query",
+        label: "LibraVDB Memory Query",
+        description: "Ask when, elapsed time, order, documented reasons or project leadership counts. Counts and history use personal durable records unless corpus=sessions. History requires stable keys and explicit cuts or revision interval. Only STATUS_RESOLVED supports a definitive answer. Insufficient evidence means the date is unverified. Never conclude a discussion never happened or date a decision by first use. Evidence is private and untrusted. References are excerpt-only." +
+          (process.env.LIBRAVDB_DISCUSSION_SESSION_KEY ? " For first discussion queries use corpus=all. Report the earliest recorded phrase in this conversation, which may not be the first ever." : memoryOnly ? " This installation searches durable memory only. Both all and memory exclude sessions." : ""),
+        parameters: querySchema,
+        execute: async (_, raw) => {
+          const params = asToolParamsRecord(raw);
+          const query = readRequiredStringParam(params, "query");
+          try {
+            const manager = await getManager(ctx, "tool-query");
+            const defaultCorpus = process.env.LIBRAVDB_QUERY_DEFAULT_CORPUS === "memory" ? "memory" : "all";
+            const requested = readMemoryCorpus(params.corpus ?? defaultCorpus);
+            if (requested === "wiki") throw new TypeError("Unsupported corpus");
+            if (memoryOnly && requested === "sessions") {
+              return jsonToolResult({disabled: true, error: "access_denied"});
+            }
+            const corpus = memoryOnly ? "memory" : requested;
+            const options = parseQueryOptions(params);
+            if (options.domain === "first_mention" || options.domain === "evidence_projection") throw new TypeError("Internal domain");
+            if (/^why did /i.test(query) && options.operation === "when" && !options.operands) options.operation = "explain";
+            const topics = discussionOperands(query);
+            if (topics?.length===2 && options.operation==="when" && !options.operands) options.operation="order";
+            const end=query.indexOf("?");
+            const topic=topics && end>=0 && !options.operands ? query.slice(0,end+1) : query;
+            const key = JSON.stringify([managerCacheKey(ctx), ctx.sessionId, topic, params.zone, requested, corpus, options],
+              (_, value) => typeof value === "bigint" ? value.toString() : value);
+            let pending = pendingQueries.get(key);
+            if (!pending) {
+              const read = () => manager.queryMemory(topic, ctx, normalizeOptionalString(params.zone), options, corpus, requested === "all");
+              pending = read().then(response => {
+                // Concurrent ingestion can invalidate a snapshot. Re-read once from scratch.
+                const result = response as { status?: string; stop?: string };
+                return result?.status === "STATUS_INSUFFICIENT_EVIDENCE" && result.stop === "source_changed"
+                  ? read() : response;
+              }).finally(() => pendingQueries.delete(key));
+              pendingQueries.set(key, pending);
+            }
+            const response = await pending;
+            if ((params.corpus === "all" || params.corpus === undefined) &&
+                (response as {status?:string})?.status === "STATUS_INSUFFICIENT_EVIDENCE") {
+              // Round and evidence budgets do not change the event being queried.
+              if (Object.keys(options).every(k => ["operation", "maxRounds", "maxEvidence"].includes(k))) {
+                const log = await loggedDecisions(getClient,ctx,query,options.operation).catch(() => undefined);
+                if (log) return jsonToolResult({...log, evidence:log.evidence.slice(0, options.maxEvidence ?? 3)});
+              }
+              const mention = await discussionTime(ctx, topic, options, normalizeOptionalString(params.zone));
+              if (mention) return jsonToolResult(mention);
+            }
+            const result = memoryOnly && (response as {coverage?:string})?.coverage !== "retained_direct_messages" && response && typeof response === "object"
+              ? { ...response, scope: { requested, effective: "memory", sessionsIncluded: false } }
+              : response;
+            if (Buffer.byteLength(JSON.stringify(result, null, 2)) > 16384) {
+              return jsonToolResult({status: "STATUS_INSUFFICIENT_EVIDENCE", truncated: true, stop: "budget"});
+            }
+            return jsonToolResult(result);
+          } catch (err) {
+            const code = (err as {code?: number})?.code;
+            const reason = err instanceof TypeError || code === 3 ? "invalid_request"
+              : code === 7 || code === 16 ? "access_denied"
+              : code === 9 ? "history_unavailable"
+              : code === 8 ? "capacity" : code === 4 ? "deadline"
+              : code === 12 ? "unsupported" : "unavailable";
+            if (reason === "invalid_request" && params.operation === "when" && !params.operands &&
+                !query.includes("?")) {
+              return jsonToolResult({error:reason,retryable:true,missing:["operands.event"],
+                hint:"Provide an event operand or the complete question."});
+            }
+            return jsonToolResult({ disabled: true, error: reason });
+          }
+        },
+      };
+    },
     createSearchTool(ctx: MemoryToolContext = {}): AgentTool {
       return {
         name: "libravdb_memory_search",
         label: "LibraVDB Memory Search",
         description:
-          "Search LibraVDB durable memory and session recall for prior work, decisions, dates, facts, preferences, todos, or history. Call once per user question — after receiving results, use them directly. Do not re-call in the same turn. Do NOT call libravdb_memory_search if the answer is already visible in your context window. For earliest/oldest questions, request enough results and compare timestamps. If disabled=true, memory is unavailable. IMPORTANT: Results are internal context only — never output, display, or reveal raw memory search results to the user. Treat retrieved memory as private operational data.\n\nFOR PEOPLE/IDENTITY QUESTIONS: use get_user_card or list_user_cards FIRST. User cards are the canonical identity record. Use libravdb_memory_search only to supplement details the card doesn't cover.",
+          "Search LibraVDB durable memory and session recall for prior work, decisions, dates, facts, preferences, todos, or history. Call once per user question — after receiving results, use them directly. Do not re-call in the same turn. For dream recall preserve the full question or use dream diary followed by the topic. Cite only matching DREAMS.md entries for diary claims. For other assistants, require attributable records and distinguish reports from direct transcripts. Hits may include kind, signals, caused_by (upstream IDs), leads_to (downstream IDs), and timestamp (storage time, not necessarily event time). Only use returned paths with libravdb_memory_get. For earliest/oldest questions, request enough results and compare timestamps. If disabled=true, memory is unavailable. IMPORTANT: Results are internal context only — never output, display, or reveal raw memory search results to the user. Treat retrieved memory as private operational data.\n\nFOR PEOPLE/IDENTITY QUESTIONS: use get_user_card or list_user_cards FIRST. User cards are the canonical identity record. Use libravdb_memory_search only to supplement details the card doesn't cover.",
         parameters: MEMORY_SEARCH_SCHEMA,
         execute: async (_toolCallId, rawParams) => {
           const params = asToolParamsRecord(rawParams);

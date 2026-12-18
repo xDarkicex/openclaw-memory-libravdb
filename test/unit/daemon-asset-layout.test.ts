@@ -18,3 +18,13 @@ test("daemon packaging scripts keep runtime and model asset layout in sync", () 
     assert.match(source, /t5-small/);
   }
 });
+
+test("daemon downloads and chart metadata use the same prerelease independently of the plugin", () => {
+  const pkg = JSON.parse(read("package.json"));
+  const version = pkg.libravdbdVersion;
+  assert.equal(version, "1.9.37-beta.6");
+  assert.match(read("scripts/postinstall.js"), /installDaemon\(pkg\.libravdbdVersion\)/);
+  assert.ok(read("scripts/auto-install.sh").includes(`tag="v${version}"`));
+  assert.ok(read("deploy/Dockerfile").includes(`ARG LIBRAVDBD_VERSION=${version}`));
+  assert.ok(read("deploy/helm/libravdbd/Chart.yaml").includes(`appVersion: "${version}"`));
+});

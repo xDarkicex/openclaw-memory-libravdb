@@ -12,7 +12,10 @@
     "contextEngine": true,
     "tools": [
       "libravdb_memory_search",
+      "libravdb_memory_query",
       "libravdb_memory_get",
+      "libra_agent_note",
+      "libra_agent_note_search",
       "memory_describe",
       "memory_expand",
       "memory_grep",
@@ -132,6 +135,12 @@
       },
       "useSessionRecallProjection": {
         "type": "boolean"
+      },
+      "historicalToolReplay": {
+        "type": "string",
+        "enum": ["full", "recall", "smart"],
+        "default": "full",
+        "description": "Recall mode omits completed historical tool exchanges and reasoning from replay, retaining final answers. Smart mode also indexes compact session descriptors asynchronously and retrieves bounded original transcript excerpts for relevant queries. Current and unresolved exchanges remain exact. Smart mode requires the host session-transcript-runtime SDK."
       },
       "grpcEndpoint": {
         "type": "string",

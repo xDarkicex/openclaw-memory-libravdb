@@ -15,8 +15,8 @@ importers:
         specifier: ^1.7.0
         version: 1.7.0(@bufbuild/protobuf@1.10.1)(@connectrpc/connect@1.7.0(@bufbuild/protobuf@1.10.1))
       '@xdarkicex/libravdb-contracts':
-        specifier: ^2.0.27
-        version: 2.0.27
+        specifier: 2.0.31
+        version: 2.0.31
     devDependencies:
       '@bufbuild/protobuf':
         specifier: 1.10.1
@@ -778,8 +778,8 @@ packages:
   '@ubjs/node@0.31.0-3':
     resolution: {integrity: sha512-qNMpi2LICNwxGXZyRF8fSDBSpbezyZbEsydrbiMPJOmtOWr4tmZIEl7jkWGHVGShoBvHfFo4eHp5B4UVP928Cg==}
 
-  '@xdarkicex/libravdb-contracts@2.0.27':
-    resolution: {integrity: sha512-b0oGYHCH4+VGh8vIYxHJz+8Fp6Sjdc16MG/b+x9K7l1x1CzgnPTqWgMHB/y2FDkA2K0/7/evrNJ8FRS2KyBLqQ==}
+  '@xdarkicex/libravdb-contracts@2.0.31':
+    resolution: {integrity: sha512-qKFNFoNot13JA5Y0zK+FR37fFK58Sbxz3gSkZuOaqjwXVuUpzroaK6Iskn4+5bhFbQCIJLeX+d/ZMM5bgB/ZPA==}
     engines: {node: '>=22'}
 
   abort-controller@3.0.0:
@@ -2668,7 +2668,7 @@ snapshots:
       '@ubjs/node-win32-arm64-msvc': 0.31.0-3
       '@ubjs/node-win32-x64-msvc': 0.31.0-3
 
-  '@xdarkicex/libravdb-contracts@2.0.27':
+  '@xdarkicex/libravdb-contracts@2.0.31':
     dependencies:
       '@bufbuild/protobuf': 1.10.1
 

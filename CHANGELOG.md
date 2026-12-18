@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.12.0 — 2026-12-17
+
+### Added
+
+- Query scoped memory with source evidence using `libravdb_memory_query`. The tool requires `LIBRAVDB_ENABLE_MEMORY_QUERY=1` and matching daemon permissions.
+- Save and search agent notes with `libra_agent_note` and `libra_agent_note_search`.
+- Choose `recall` or `smart` for `historicalToolReplay` to reduce repeated tool output. Smart mode retrieves relevant transcript excerpts through the host SDK. Full replay remains the default.
+
+### Fixed
+
+- Keep active tool exchanges intact and prevent older, overlapping hydration requests from replacing the newest turn’s evidence.
+- Reject compaction results that miss the host’s token target, even when the daemon reduced the token count.
+- Validate predictions against the next turn and keep dream generation separate from conversation recall.
+
+### Compatibility
+
+- Use [libravdbd v1.9.37-beta.6](https://github.com/xDarkicex/homebrew-openclaw-libravdb-memory/releases/tag/v1.9.37-beta.6) and contracts v2.0.31. Direct daemon downloads now use the daemon release tag independently of the plugin version.
+
 ## v1.11.1 — 2026-11-04
 
 Patch release fixing daemon data and model storage write permissions in the Terraform VM bootstrap script.

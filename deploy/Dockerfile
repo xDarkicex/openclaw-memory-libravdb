@@ -7,20 +7,20 @@ RUN apk add --no-cache ca-certificates curl tzdata && \
     adduser -D -h /var/lib/libravdbd libravdb
 
 # Download daemon binary from public releases
-ARG LIBRAVDBD_VERSION=latest
+ARG LIBRAVDBD_VERSION=1.9.37-beta.6
 RUN if [ "$LIBRAVDBD_VERSION" = "latest" ]; then \
-        RELEASE=$(curl -fsSL https://api.github.com/repos/zephyr-systems/libravdbd/releases/latest) && \
+        RELEASE=$(curl -fsSL https://api.github.com/repos/xDarkicex/homebrew-openclaw-libravdb-memory/releases/latest) && \
         VERSION=$(printf '%s\n' "$RELEASE" | grep tag_name | cut -d'"' -f4) && \
         test -n "$VERSION"; \
     else \
-        VERSION="v${LIBRAVDBD_VERSION}"; \
+        VERSION="v${LIBRAVDBD_VERSION#v}"; \
     fi && \
     case "${TARGETARCH}" in \
         amd64) ARCH="amd64";; \
         arm64) ARCH="arm64";; \
         *) echo "Unsupported target architecture: ${TARGETARCH}" >&2; exit 1;; \
     esac && \
-    curl -fsSL "https://github.com/zephyr-systems/libravdbd/releases/download/${VERSION}/libravdbd-linux-${ARCH}" \
+    curl -fsSL "https://github.com/xDarkicex/homebrew-openclaw-libravdb-memory/releases/download/${VERSION}/libravdbd-linux-${ARCH}" \
         -o /usr/local/bin/libravdbd && \
     chmod +x /usr/local/bin/libravdbd
 

@@ -18,11 +18,11 @@ const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
 
 mkdirSync(outDir, { recursive: true });
 
-const installed = await installDaemon(pkg.version);
+const installed = await installDaemon(pkg.libravdbdVersion);
 if (!installed) {
   console.error("[openclaw-memory-libravdb] FATAL: daemon binary could not be installed.");
   console.error("  1. Check your internet connection (prebuilt download failed)");
-  console.error(`  2. Confirm release assets exist for v${pkg.version} and ${process.platform}-${process.arch}`);
+  console.error(`  2. Confirm release assets exist for v${pkg.libravdbdVersion} and ${process.platform}-${process.arch}`);
   process.exit(1);
 }
 

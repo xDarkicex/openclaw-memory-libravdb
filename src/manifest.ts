@@ -1,9 +1,12 @@
+import { manifestOverlap } from "./manifest-overlap.js";
+import { appendDelta, checkpoint, loadActive, readCheckpointSync } from "./manifest-journal.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import * as os from "node:os";
 
 export interface TurnEntry {
+  seedParentHash?: string;
   index: number;
   role: string;
   contentHash: string;
@@ -31,6 +34,16 @@ export interface KernelCompatibleMessage {
   role: string;
   content: string;
   id?: string;
+}
+
+async function fileExists(file: string) {
+  try {
+    await fs.promises.stat(file);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
 }
 
 export class TurnManifestStore {
@@ -82,7 +95,7 @@ export class TurnManifestStore {
             if (fs.existsSync(candidate)) {
               try {
                 const raw = fs.readFileSync(candidate, "utf8");
-                const manifest = JSON.parse(raw) as TurnManifest;
+                const manifest = readCheckpointSync(candidate, raw);
                 if (manifest.sessionId === sessionId && this.verifyChain(manifest)) {
                   return manifest;
                 }
@@ -122,7 +135,7 @@ export class TurnManifestStore {
 
     try {
       const raw = fs.readFileSync(filePath, "utf8");
-      const manifest = JSON.parse(raw) as TurnManifest;
+      const manifest = readCheckpointSync(filePath, raw);
 
       if (manifest.sessionId !== sessionId) {
         logger?.warn?.(`[LibraVDB] Manifest session mismatch for ${sessionId}. Forcing re-sync.`);
@@ -134,7 +147,7 @@ export class TurnManifestStore {
         if (fs.existsSync(candidate)) {
           try {
             const activeRaw = fs.readFileSync(candidate, "utf8");
-            const activeManifest = JSON.parse(activeRaw) as TurnManifest;
+            const activeManifest = readCheckpointSync(candidate, activeRaw);
             if (activeManifest.sessionId === sessionId && this.verifyChain(activeManifest)) {
               return activeManifest;
             }
@@ -161,6 +174,36 @@ export class TurnManifestStore {
     }
   }
 
+  // Engine calls are serialized by session. Legacy adoption still uses the
+  // existing synchronous claim exactly once, only when a legacy file exists.
+  public async loadForTurn(sessionId: string, logger?: Parameters<TurnManifestStore["load"]>[1]) {
+    const file = this.getManifestPath(sessionId);
+    try {
+      return await loadActive(file, m =>
+        m.sessionId === sessionId && m.destination === this.destination && this.verifyChain(m));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        logger?.error?.("Failed to verify manifest", err);
+        throw err;
+      }
+      const legacy = path.join(this.getManifestDir(), this.hashString(sessionId) + ".manifest.json");
+      if (await fileExists(file)) throw err;
+      if (await fileExists(legacy)) return this.load(sessionId, logger);
+      return this.createEmpty(sessionId);
+    }
+  }
+
+  public async resetForTurn(base: TurnManifest, current: () => boolean) {
+    base.destination = this.destination;
+    await checkpoint(this.getManifestPath(base.sessionId), base, current);
+  }
+
+  public async persistDelta(base: TurnManifest, delta: TurnManifest, current: () => boolean) {
+    base.destination = this.destination;
+    const {turns, tailHash, version, recoveryPending} = delta;
+    await appendDelta(this.getManifestPath(base.sessionId), base, {turns, tailHash, version, recoveryPending}, current);
+  }
+
   public save(manifest: TurnManifest): void {
     this.writeManifest(this.getManifestPath(manifest.sessionId), {
       ...manifest,
@@ -180,7 +223,7 @@ export class TurnManifestStore {
   }
 
   public verifyChain(manifest: TurnManifest): boolean {
-    let currentHash = "0000000000000000000000000000000000000000000000000000000000000000";
+    let currentHash = manifest.turns[0]?.seedParentHash ?? "0000000000000000000000000000000000000000000000000000000000000000";
 
     for (const turn of manifest.turns) {
       const expectedHash = this.hashString(`${turn.index}${turn.role}${turn.contentHash}${currentHash}`);
@@ -203,53 +246,7 @@ export class TurnManifestStore {
     incomingMessages: KernelCompatibleMessage[],
     hostMessageIds?: ReadonlySet<string>,
   ): number {
-    if (manifest.turns.length === 0) {
-      return 0;
-    }
-
-    const maxOverlap = Math.min(manifest.turns.length, incomingMessages.length);
-    for (let overlapLength = maxOverlap; overlapLength > 0; overlapLength--) {
-      if (this.matchesManifestTail(manifest.turns, incomingMessages, overlapLength, hostMessageIds)) {
-        return overlapLength;
-      }
-    }
-
-    // No overlap found — OpenClaw trimmed too much or session diverged
-    return 0;
-  }
-
-  private matchesManifestTail(
-    turns: TurnEntry[],
-    incomingMessages: KernelCompatibleMessage[],
-    overlapLength: number,
-    hostMessageIds?: ReadonlySet<string>,
-  ): boolean {
-    const manifestStart = turns.length - overlapLength;
-    let hasMessageIdentity = false;
-
-    for (let i = 0; i < overlapLength; i++) {
-      const turn = turns[manifestStart + i];
-      const msg = incomingMessages[i];
-      if (!turn || !msg || turn.role !== msg.role || (turn.sourceContentHash ?? turn.contentHash) !== this.hashString(msg.content)) {
-        return false;
-      }
-      const incomingIdHash = msg.id ? this.hashString(msg.id) : undefined;
-      // Content-only matching remains necessary for legacy manifests and
-      // generated/rotated IDs. Two known host identities, however, must agree.
-      if (turn.idSource === "host" && turn.idHash && msg.id && hostMessageIds?.has(msg.id)
-        && turn.idHash !== incomingIdHash) {
-        return false;
-      }
-      if (turn.idHash || incomingIdHash) {
-        if (turn.idHash === incomingIdHash) {
-          hasMessageIdentity = true;
-        } else if (overlapLength === 1) {
-          return false;
-        }
-      }
-    }
-
-    return hasMessageIdentity || overlapLength > 1;
+    return manifestOverlap(manifest.turns, incomingMessages, text => this.hashString(text), hostMessageIds);
   }
 
   public appendACKedMessages(
