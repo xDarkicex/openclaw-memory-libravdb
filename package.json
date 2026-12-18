@@ -1,6 +1,6 @@
 {
   "name": "@xdarkicex/openclaw-memory-libravdb",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "libravdbdVersion": "1.9.37",
   "type": "module",
   "main": "./dist/index.js",
