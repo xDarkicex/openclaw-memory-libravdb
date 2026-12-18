@@ -197,10 +197,8 @@ export function resolveIdentity(params: {
 /**
  * Resolves a stable tenant key for multi-agent DB routing.
  *
- * Priority chain:
- *   1. cfg.tenantId (explicit config, highest priority)
- *   2. LIBRAVDB_AGENT_ID env var (container/CI override)
- *   3. Fall back to resolved userId (existing identity system)
+ * Explicit agent mappings win. Main and unscoped calls retain the legacy
+ * database. Other agents get a stable registry-safe key under that identity.
  */
 export function resolveTenantKey(cfg: PluginConfig, agentId?: string): string {
   // Per-agent override (highest priority).
@@ -210,16 +208,11 @@ export function resolveTenantKey(cfg: PluginConfig, agentId?: string): string {
     if (entry && typeof entry === "object") return entry.primary.trim();
   }
 
-  const explicit = cfg.tenantId?.trim();
-  if (explicit) return explicit;
-
-  const envId = process.env.LIBRAVDB_AGENT_ID?.trim();
-  if (envId) return envId;
-
-  return resolveIdentity({
-    configUserId: cfg.userId,
-    identityPath: cfg.identityPath,
-  }).userId;
+  const base = cfg.tenantId?.trim() || process.env.LIBRAVDB_AGENT_ID?.trim() ||
+    resolveIdentity({ configUserId: cfg.userId, identityPath: cfg.identityPath }).userId;
+  if (!agentId || agentId === "main") return base;
+  // Hash both components before registry filename normalization can collapse them.
+  return "agent-" + createHash("sha256").update(JSON.stringify([base, agentId])).digest("hex");
 }
 
 // resolveReadTenants returns all tenant keys an agent can read from

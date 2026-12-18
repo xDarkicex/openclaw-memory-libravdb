@@ -126,6 +126,7 @@ test("slot check — ours: register succeeds", () => {
   ]);
   assert.deepEqual(api.registrations.tools, [
 
+    "libravdb_memory_query",
     "libravdb_memory_search",
     "libravdb_memory_get",
     "libra_agent_note",

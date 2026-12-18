@@ -9,8 +9,8 @@ export interface PluginConfig {
    *  agent to isolate memory storage. */
   tenantId?: string;
   /** Per-agent tenant overrides. Maps agentId → tenantId (string) or
-   *  { primary: string, readAccess?: string[] } (object). Agents not listed
-   *  fall through to tenantId → userId. Opt-in. */
+   *  { primary: string, readAccess?: string[] } (object). Unmapped agents get isolated keys.
+   *  Main retains the existing tenantId or user identity. */
   tenantIdByAgent?: Record<string, string | { primary: string; readAccess?: string[] }>;
   /** Maximum number of hard constraint rules. Default 20. */
   maxRules?: number;

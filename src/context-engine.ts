@@ -3759,7 +3759,7 @@ export function buildContextEngineFactory(
           };
           let verifiedClaims = false;
           if (retrievalQuery && discussionScope(args) && cfg.crossSessionRecall !== false &&
-              process.env.LIBRAVDB_ENABLE_MEMORY_QUERY === "1") {
+              process.env.LIBRAVDB_ENABLE_MEMORY_QUERY !== "0") {
             try {
               const primary = await runtime.getClient({sessionId,sessionKey:args.sessionKey,primaryOnly:true});
               const facts = await readEvidence(primary,resolveUserCollection(userId),retrievalQuery);

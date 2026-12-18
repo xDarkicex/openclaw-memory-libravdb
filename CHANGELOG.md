@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.13.0 — 2026-12-17
+
+[GitHub release](https://github.com/xDarkicex/openclaw-memory-libravdb/releases/tag/v1.13.0) · [npm package](https://www.npmjs.com/package/@xdarkicex/openclaw-memory-libravdb/v/1.13.0)
+
+### Changed
+
+- Enable `libravdb_memory_query` by default. All eight operations use the primary tenant, including when ordinary search has additional read access.
+- Give each unmapped non-main agent an independent database on first use. Main and existing explicit mappings retain their keys.
+- Target [stable libravdbd 1.9.37](https://github.com/xDarkicex/homebrew-openclaw-libravdb-memory/releases/tag/v1.9.37) in the installer, Docker image and Helm chart.
+
+### Upgrade
+
+Existing shared records stay in their original database. To preserve intentional sharing, explicitly map each affected agent to the old key with `tenantIdByAgent`. Set `LIBRAVDB_ENABLE_MEMORY_QUERY=0` to disable the query tool.
+
 ## v1.12.0 — 2026-12-17
 
 [GitHub release](https://github.com/xDarkicex/openclaw-memory-libravdb/releases/tag/v1.12.0) · [npm package](https://www.npmjs.com/package/@xdarkicex/openclaw-memory-libravdb/v/1.12.0) · [Changes since v1.11.1](https://github.com/xDarkicex/openclaw-memory-libravdb/compare/v1.11.1...v1.12.0)

@@ -62,7 +62,7 @@ if (args.at(-1).endsWith(".sha256")) {
   });
 }
 
-test("manual install distinguishes matching and outdated daemon prereleases", {
+test("manual install upgrades the daemon beta and retains the matching stable version", {
   skip: !bashAvailable && "Bash is required to run the installer",
 }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "libravdb-version-"));
@@ -71,7 +71,7 @@ test("manual install distinguishes matching and outdated daemon prereleases", {
     fs.mkdirSync(bin, { recursive: true });
     fs.writeFileSync(path.join(bin, "libravdbd"),
       '#!/bin/sh\n[ "$1" = version ] || exit 1\necho "libravdbd $FIXTURE_VERSION"\n', { mode: 0o755 });
-    for (const version of ["1.9.37-beta.5", "1.9.37-beta.6"]) {
+    for (const version of ["1.9.37-beta.6", "1.9.37"]) {
       const result = spawnSync("bash", ["-c", [
         'source "$1"',
         'install_daemon_asset() { echo "FETCH $1"; }',
@@ -81,8 +81,8 @@ test("manual install distinguishes matching and outdated daemon prereleases", {
         env: { ...process.env, HOME: root, FIXTURE_VERSION: version }, encoding: "utf8",
       });
       assert.equal(result.status, 0, result.stderr);
-      if (version.endsWith(".5")) {
-        assert.match(result.stdout, /FETCH .*\/v1\.9\.37-beta\.6\/libravdbd-linux-amd64/);
+      if (version.includes("-beta.")) {
+        assert.match(result.stdout, /FETCH .*\/v1\.9\.37\/libravdbd-linux-amd64/);
       } else {
         assert.doesNotMatch(result.stdout, /FETCH/);
       }
