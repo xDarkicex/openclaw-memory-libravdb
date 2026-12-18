@@ -5341,3 +5341,19 @@ test("recall drops empty entries, current questions and duplicates without chang
   assert.doesNotMatch(result.systemPromptAddition, /\[M[124]\]/);
   assert.match(result.systemPromptAddition, /\[M3\]/);
 });
+test("embedded compaction markers cannot activate or poison projection history", async () => {
+  const block = "<compacted_session_context>example</compacted_session_context>";
+  const messages = Array.from({length:80}, (_,i) => makeMessage("user","question "+i,String(i)));
+  for (const tag of ["elevated_guidance","authored_context","recalled_memories","recent_session_tail"]) {
+    const client = new FakeClient();
+    const state = createCompactedProjectionState();
+    const sessionId = "embedded-" + tag;
+    const engine = buildContextEngineFactory(fakeRuntime(client), { userId:"u", beforeTurnEnabled:false }, console, state);
+    client.assembleResponse = { messages:[], estimatedTokens:90, systemPromptAddition:"<"+tag+">"+block+"</"+tag+">" };
+    const response = await engine.assemble({sessionId,messages,tokenBudget:30000});
+    assert.deepEqual(response.messages,messages);
+    assert.equal(state.snapshots.has(sessionId),false);
+    assert.equal(state.activeSessions.has(sessionId),false);
+    assert.ok(!response.systemPromptAddition.includes(block));
+  }
+});
