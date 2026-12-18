@@ -3,6 +3,7 @@ import type { LoggerLike, PluginConfig } from "./types.js";
 import { formatError } from "./format-error.js";
 import { resolveTenantKey, resolveReadTenants } from "./identity.js";
 import { existsSync, statSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 
 export interface ClientScope {
@@ -94,6 +95,7 @@ export function createPluginRuntime(
   cfg: PluginConfig,
   logger: LoggerLike = console,
 ): PluginRuntime {
+  const shutdown = new AbortController();
   const started = new Map<string, Promise<LibravDBClient>>();
   // Some host callbacks omit sessionKey. Keep their last explicit agent binding
   // through session-end: already queued ingestion can still need it afterward.
@@ -127,9 +129,10 @@ export function createPluginRuntime(
         validateEmbeddingConfig(cfg);
         validateTlsConfig(cfg, logger);
 
+        const timeoutMs = cfg.rpcTimeoutMs ?? (ENV_RPC_TIMEOUT_MS || DEFAULT_RPC_TIMEOUT_MS);
         client = new LibravDBClient({
           endpoint: cfg.grpcEndpoint || cfg.sidecarPath,
-          timeoutMs: cfg.rpcTimeoutMs ?? (ENV_RPC_TIMEOUT_MS || DEFAULT_RPC_TIMEOUT_MS),
+          timeoutMs,
           tlsCaPath: cfg.grpcEndpointTlsCa,
           tlsMode: cfg.grpcEndpointTlsMode,
           tlsClientCertPath: cfg.grpcEndpointTlsClientCert,
@@ -138,7 +141,27 @@ export function createPluginRuntime(
         });
         client.setReadTenants(readTenants);
 
-        await client.bootstrapHandshake();
+        // Share one retry loop per tenant. Only retry connection establishment,
+        // never an application RPC or a protocol/authentication failure.
+        const deadline = performance.now() + Math.min(30_000, resolveStartupHealthTimeoutMs(cfg));
+        let backoff = 250;
+        for (;;) {
+          try {
+            await client.bootstrapHandshake({
+              signal: shutdown.signal,
+              timeoutMs: Math.max(1, Math.min(timeoutMs, Math.ceil(deadline - performance.now()))),
+            });
+            break;
+          } catch (error) {
+            if (shutdown.signal.aborted || performance.now() + backoff >= deadline ||
+                !/\bconnect (?:ENOENT|ECONNREFUSED)\b/.test(formatError(error))) {
+              throw error;
+            }
+            if (backoff === 250) logger.warn?.("LibraVDB daemon not ready, retrying startup handshake");
+            await delay(backoff, undefined, { signal: shutdown.signal });
+            backoff = Math.min(backoff * 2, 2000);
+          }
+        }
         return client;
       })().catch((error) => {
         started.delete(key);
@@ -175,6 +198,7 @@ export function createPluginRuntime(
       if (shutdownPromise) return shutdownPromise;
       shutdownPromise = (async () => {
         shuttingDown = true;
+        shutdown.abort();
 
         for (const task of shutdownTasks.splice(0).reverse()) {
           try {
