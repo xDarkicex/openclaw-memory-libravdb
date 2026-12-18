@@ -5259,3 +5259,54 @@ test("preflight and user-only ingestion preserve the previous shadow batch for v
   clearCompactedProjectionState(state, args.sessionId);
   assert.equal(state.predictions.size, 0);
 });
+
+test("one outside entity survives ranking and previously discussed entities are skipped", async () => {
+  class Related extends FakeClient {
+    async beforeTurnKernel() {
+      return { predictions: [], validatedPredictionIndices: [0, 1, 2] };
+    }
+  }
+  const client = new Related();
+  client.afterTurnResponse = { ok:true, turnCount:1, predictions:[41,42,43].map(n => ({
+    id:String(n), text:"Related entity: Proposition "+n+". Previously mentioned alongside Proposition 40 (co-mention only).",
+    reason:"related", sourceKind:"entity_link", horizon:1, collection:"user:fixed-user",
+    recordVersion:1n, sourceGeneration:7n, expiresAtMs:BigInt(Date.now()+60000),
+  })) };
+  const engine = buildContextEngineFactory(fakeRuntime(client), {userId:"fixed-user"});
+  const args = {sessionId:"outside",sessionKey:"sk1",messages:[makeMessage("assistant","We discussed Prop 41.")]};
+  await engine.afterTurn(args);
+  const prompt = "What about Proposition 40?";
+  const result = await engine.assemble({...args,prompt,messages:[...args.messages,makeMessage("user",prompt)],tokenBudget:4000});
+  assert.equal(result.systemPromptAddition.match(/<predicted_context_item>/g)?.length,1);
+  assert.match(result.systemPromptAddition,/Related entity: Proposition 42/);
+});
+
+test("a question forecast survives empty reply batches and is never submitted on its own question", async () => {
+  const counts: number[] = [];
+  class Related extends FakeClient {
+    async beforeTurnKernel(params: Record<string, unknown>) {
+      counts.push((params.pendingPredictions as unknown[] | undefined)?.length ?? 0);
+      return { predictions: [], validatedPredictionIndices: [0] };
+    }
+  }
+  const client = new Related();
+  client.afterTurnResponse = { ok:true, turnCount:1, predictions:[{
+    id:"elsewhere", text:"Related entity: Ticket 20. Previously mentioned alongside Ticket 5 (co-mention only).",
+    reason:"related", sourceKind:"entity_link", horizon:1, collection:"user:fixed-user",
+    recordVersion:1n, sourceGeneration:7n, expiresAtMs:BigInt(Date.now()+60000),
+  }] };
+  const engine = buildContextEngineFactory(fakeRuntime(client), { userId:"fixed-user" });
+  const args = {sessionId:"stage",sessionKey:"sk-stage",messages:[makeMessage("user","When did we discuss Ticket 5?")]};
+  await engine.afterTurn(args);
+  const first = await engine.assemble({...args,prompt:"When did we discuss Ticket 5?",tokenBudget:4000});
+  assert.doesNotMatch(first.systemPromptAddition,/Related entity/);
+  client.afterTurnResponse = {ok:true,turnCount:2,predictions:[]};
+  for (const text of ["Checking", "Here is the summary"]) {
+    await engine.afterTurn({...args,messages:[makeMessage("assistant",text)]});
+    await flushIngestion(engine);
+  }
+  const next = "What about Ticket 5 next week?";
+  const result = await engine.assemble({...args,messages:[makeMessage("user",next)],prompt:next,tokenBudget:4000});
+  assert.deepEqual(counts,[0,1]);
+  assert.match(result.systemPromptAddition,/Related entity: Ticket 20/);
+});
