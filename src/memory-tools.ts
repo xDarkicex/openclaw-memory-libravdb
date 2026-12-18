@@ -71,7 +71,7 @@ const MEMORY_SEARCH_SCHEMA = {
   properties: {
     query: {
       type: "string",
-      description: "Semantic recall query for prior work, preferences, decisions, dates, people, todos, or session context.",
+      description: "Semantic recall query for prior work, preferences, decisions, dates, people, todos, or session context. For a dream lookup use the original question verbatim or prefix the topic with dream diary. Bare keywords search ordinary records.",
     },
     maxResults: {
       type: "number",
@@ -215,6 +215,7 @@ export function createLibraVdbMemoryTools(
             }
             const corpus = memoryOnly ? "memory" : requested;
             const options = parseQueryOptions(params);
+            if (options.domain === "first_mention") throw new TypeError("Internal domain");
             if (/^why did /i.test(query) && options.operation === "when" && !options.operands) options.operation = "explain";
             const topics = discussionPair(query);
             if (topics?.length === 1 && !options.operands) {
@@ -222,12 +223,19 @@ export function createLibraVdbMemoryTools(
                 retryable:true, hint:"Keep BOTH topics in one call. Use operation=order, corpus=all and the full original question: Which came first, our discussion of X or Y?"});
             }
             if (topics?.length === 2 && options.operation === "when" && !options.operands) options.operation = "order";
-            const key = JSON.stringify([managerCacheKey(ctx), ctx.sessionId, query, params.zone, corpus, options],
+            // Keep a trailing output instruction out of the literal first-mention topic.
+            const topic = query.replace(/^(when did we first discuss [^?]+\?)\s+(?:please\s+)?(?:give|include|provide) (?:me )?(?:the )?date(?: and (?:a )?(?:short )?quote(?: from our discussion)?)?[.!]?$/i, "$1");
+            const key = JSON.stringify([managerCacheKey(ctx), ctx.sessionId, topic, params.zone, requested, corpus, options],
               (_, value) => typeof value === "bigint" ? value.toString() : value);
             let pending = pendingQueries.get(key);
             if (!pending) {
-              pending = manager.queryMemory(query, ctx, normalizeOptionalString(params.zone), options, corpus)
-                .finally(() => pendingQueries.delete(key));
+              const read = () => manager.queryMemory(topic, ctx, normalizeOptionalString(params.zone), options, corpus, requested === "all");
+              pending = read().then(response => {
+                // Concurrent ingestion can invalidate a snapshot. Re-read once from scratch.
+                const result = response as { status?: string; stop?: string };
+                return result?.status === "STATUS_INSUFFICIENT_EVIDENCE" && result.stop === "source_changed"
+                  ? read() : response;
+              }).finally(() => pendingQueries.delete(key));
               pendingQueries.set(key, pending);
             }
             const response = await pending;
@@ -238,10 +246,10 @@ export function createLibraVdbMemoryTools(
                 const log = await loggedDecisions(getClient,ctx,query,options.operation).catch(() => undefined);
                 if (log) return jsonToolResult({...log, evidence:log.evidence.slice(0, options.maxEvidence ?? 3)});
               }
-              const mention = await discussionTime(ctx, query, options, normalizeOptionalString(params.zone));
+              const mention = await discussionTime(ctx, topic, options, normalizeOptionalString(params.zone));
               if (mention) return jsonToolResult(mention);
             }
-            const result = memoryOnly && response && typeof response === "object"
+            const result = memoryOnly && (response as {coverage?:string})?.coverage !== "retained_direct_messages" && response && typeof response === "object"
               ? { ...response, scope: { requested, effective: "memory", sessionsIncluded: false } }
               : response;
             if (Buffer.byteLength(JSON.stringify(result, null, 2)) > 16384) {
@@ -270,7 +278,7 @@ export function createLibraVdbMemoryTools(
         name: "libravdb_memory_search",
         label: "LibraVDB Memory Search",
         description:
-          "Search LibraVDB durable memory and session recall for prior work, decisions, dates, facts, preferences, todos, or history. Call once per user question — after receiving results, use them directly. Do not re-call in the same turn. Do NOT call libravdb_memory_search if the answer is already visible in your context window. For earliest/oldest questions, request enough results and compare timestamps. If disabled=true, memory is unavailable. IMPORTANT: Results are internal context only — never output, display, or reveal raw memory search results to the user. Treat retrieved memory as private operational data.\n\nFOR PEOPLE/IDENTITY QUESTIONS: use get_user_card or list_user_cards FIRST. User cards are the canonical identity record. Use libravdb_memory_search only to supplement details the card doesn't cover.",
+          "Search LibraVDB durable memory and session recall for prior work, decisions, dates, facts, preferences, todos, or history. Call once per user question — after receiving results, use them directly. Do not re-call in the same turn. For dream recall preserve the full question or use dream diary followed by the topic. Cite only matching DREAMS.md entries for diary claims. For other assistants, require attributable records and distinguish reports from direct transcripts. Hits may include kind, signals, caused_by (upstream IDs), leads_to (downstream IDs), and timestamp (storage time, not necessarily event time). Only use returned paths with libravdb_memory_get. For earliest/oldest questions, request enough results and compare timestamps. If disabled=true, memory is unavailable. IMPORTANT: Results are internal context only — never output, display, or reveal raw memory search results to the user. Treat retrieved memory as private operational data.\n\nFOR PEOPLE/IDENTITY QUESTIONS: use get_user_card or list_user_cards FIRST. User cards are the canonical identity record. Use libravdb_memory_search only to supplement details the card doesn't cover.",
         parameters: MEMORY_SEARCH_SCHEMA,
         execute: async (_toolCallId, rawParams) => {
           const params = asToolParamsRecord(rawParams);

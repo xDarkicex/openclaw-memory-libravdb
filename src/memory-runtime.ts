@@ -1,3 +1,4 @@
+import { discussionScope,mentionTopics,queryMentions } from "./mention-index.js";
 import type { ClientGetter, ClientScope } from "./plugin-runtime.js";
 import { createAgentExclusionGuard } from "./agent-exclusion.js";
 import type { LibravDBClient, QueryOptions } from "./libravdb-client.js";
@@ -85,7 +86,7 @@ function createMemorySearchManager(
   }
 
   return {
-    async queryMemory(query: string, scope: ClientScope, zone?: string, options: QueryOptions = {}, corpus: "all" | "memory" | "sessions" = "all") {
+    async queryMemory(query: string, scope: ClientScope, zone?: string, options: QueryOptions = {}, corpus: "all" | "memory" | "sessions" = "all", allowDiscussion = false) {
       const userId = resolveDurableNamespace({
         userId: getResolvedUserId(scope.sessionKey),
         sessionKey: scope.sessionKey,
@@ -99,6 +100,14 @@ function createMemorySearchManager(
       }
       // QueryMemory accepts a single tenant. Keep ordinary search fan-out separate.
       const client = await getClient({ ...scope, primaryOnly: true });
+      const topics = mentionTopics(query);
+      if (allowDiscussion && topics && discussionScope(scope) && collections.includes(resolveUserCollection(userId)) &&
+          ["auto",topics.length===2?"order":"when"].includes(options.operation ?? "auto") &&
+          Object.keys(options).every(k=>["operation","maxRounds","maxEvidence"].includes(k))) {
+        const result = await queryMentions(client,resolveUserCollection(userId),query,topics,zone,options)
+          .catch(() => undefined);
+        if (result?.status==="STATUS_RESOLVED") return result;
+      }
       return client.queryMemory(query, collections, zone, options);
     },
     async search(queryOrParams: string | MemorySearchParams = {}, opts: MemorySearchParams = {}) {
