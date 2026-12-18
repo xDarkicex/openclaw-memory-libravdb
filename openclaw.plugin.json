@@ -2,7 +2,7 @@
   "id": "libravdb-memory",
   "name": "LibraVDB Memory",
   "description": "Cognitive memory engine — causal graph reasoning, predictive context, identity tracking, and hybrid vector recall with back-door adjustment scoring",
-  "version": "1.11.1",
+  "version": "1.12.0",
   "kind": [
     "memory",
     "context-engine"
@@ -138,7 +138,11 @@
       },
       "historicalToolReplay": {
         "type": "string",
-        "enum": ["full", "recall", "smart"],
+        "enum": [
+          "full",
+          "recall",
+          "smart"
+        ],
         "default": "full",
         "description": "Recall mode omits completed historical tool exchanges and reasoning from replay, retaining final answers. Smart mode also indexes compact session descriptors asynchronously and retrieves bounded original transcript excerpts for relevant queries. Current and unresolved exchanges remain exact. Smart mode requires the host session-transcript-runtime SDK."
       },
