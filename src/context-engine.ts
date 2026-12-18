@@ -4454,6 +4454,8 @@ export function buildContextEngineFactory(
           void state.adapter.refresh().catch(() => logger.warn?.("LibraVDB smart hydration background capture unavailable"));
           const lastUser = findLastUserMessageIndex(args.messages);
           if (lastUser < 0) return projected;
+          // Never publish a carry-over packet during the previous reply's preflight.
+          if (args.messages.at(-1)?.role === "assistant" && args.messages.length > lastUser + 1) return projected;
           const key = hydrationTurnKey(args.messages[lastUser]);
           const postTool = hasLiveToolProtocolAfterLastUser(args.messages, lastUser);
           const remaining = args.tokenBudget - approximateMessagesTokens(projected.messages) - approximateTokenCount(projected.systemPromptAddition);
@@ -4467,9 +4469,14 @@ export function buildContextEngineFactory(
             context = packet.context;
             logger.info?.(`LibraVDB smart hydration status=${packet.status} frames=${packet.selectedIds.length} reads=${packet.hydratedIds.length} bytes=${Buffer.byteLength(context)} elapsedMs=${Math.round(packet.elapsedMs)}`);
           }
-          if (context && Buffer.byteLength(context) <= budget) projected = { ...projected,
-            systemPromptAddition: appendSystemPromptAddition(projected.systemPromptAddition, context),
-            estimatedTokens: projected.estimatedTokens + approximateTokenCount(context) };
+          if (context && Buffer.byteLength(context) <= budget) {
+            state.adapter.markPresented(key, context);
+            projected = {
+              ...projected,
+              systemPromptAddition: appendSystemPromptAddition(projected.systemPromptAddition, context),
+              estimatedTokens: projected.estimatedTokens + approximateTokenCount(context),
+            };
+          }
         } catch {
           logger.warn?.("LibraVDB smart hydration unavailable; using recall projection");
         }

@@ -322,3 +322,50 @@ test("rejected SDK reads release their admission slot", async () => {
   assert.equal((await session.hydrate("TLS", "recovered", 16000)).hydratedIds.length, 1);
   await session.close();
 });
+
+test("presented smart evidence is compact, revalidated on retry, and not repeated across ordinary turns", async () => {
+  const f = fixture();
+  const session = f.make();
+  await session.refresh();
+  const first = await session.hydrate("TLS connection", "a", 16000);
+  assert.match(first.context, /expired yesterday/);
+  assert.doesNotMatch(first.context, /sha256|sourceIds|session|revision|eventId|Investigate the connection/);
+  assert.ok(Buffer.byteLength(first.context) <= 1024);
+  session.markPresented("a", first.context);
+  assert.equal((await session.hydrate("TLS connection", "a", 16000)).context, first.context);
+  assert.equal((await session.hydrate("TLS connection again", "b", 16000)).context, "");
+  for (const key of ["c","d","e"]) await session.hydrate("hello", key, 16000);
+  assert.match((await session.hydrate("TLS connection", "f", 16000)).context, /expired yesterday/);
+  await session.close();
+});
+
+test("smart projection excludes failed tool results and exposes only a complete verified snippet", async () => {
+  for (const raw of ['{"status":"STATUS_INSUFFICIENT_EVIDENCE","text":"no_progress"}',
+    '{"results":[{"snippet":"incomplete', '{"results":[{"snippet":"certificate renewed","sessionKey":"private"}]}']) {
+    const f = fixture();
+    f.entries[2].message.content[0].text = raw;
+    const session = f.make();
+    await session.refresh();
+    const packet = await session.hydrate("TLS connection", "a", 16000);
+    if (raw.includes("renewed")) {
+      assert.match(packet.context, /certificate renewed/);
+      assert.doesNotMatch(packet.context, /private|sessionKey/);
+      session.markPresented("a", packet.context);
+      assert.match((await session.hydrate("continue", "b", 16000)).context, /certificate renewed/);
+    } else assert.equal(packet.context, "");
+    await session.close();
+  }
+});
+
+test("a search hit repeating a question is skipped in favor of a later observation", async () => {
+  const f = fixture();
+  f.entries[2].message.content[0].text = JSON.stringify({ results: [
+    { snippet: "How did we fix the TLS connection?" }, { snippet: "A renewed certificate restored TLS." },
+  ] });
+  const session = f.make();
+  await session.refresh();
+  const packet = await session.hydrate("TLS connection", "a", 16000);
+  assert.match(packet.context, /renewed certificate/);
+  assert.doesNotMatch(packet.context, /How did we/);
+  await session.close();
+});
