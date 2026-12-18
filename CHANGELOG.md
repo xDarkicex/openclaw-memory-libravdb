@@ -2,6 +2,8 @@
 
 ## v1.12.0 — 2026-12-17
 
+[GitHub release](https://github.com/xDarkicex/openclaw-memory-libravdb/releases/tag/v1.12.0) · [npm package](https://www.npmjs.com/package/@xdarkicex/openclaw-memory-libravdb/v/1.12.0) · [Changes since v1.11.1](https://github.com/xDarkicex/openclaw-memory-libravdb/compare/v1.11.1...v1.12.0)
+
 ### Added
 
 - Query scoped memory with source evidence using `libravdb_memory_query`. The tool requires `LIBRAVDB_ENABLE_MEMORY_QUERY=1` and matching daemon permissions.
@@ -10,6 +12,7 @@
 
 ### Fixed
 
+- Recognize the daemon’s full prerelease version during manual installation. The installer upgrades older betas and skips the download when the matching binary is already installed.
 - Keep active tool exchanges intact and prevent older, overlapping hydration requests from replacing the newest turn’s evidence.
 - Reject compaction results that miss the host’s token target, even when the daemon reduced the token count.
 - Validate predictions against the next turn and keep dream generation separate from conversation recall.
