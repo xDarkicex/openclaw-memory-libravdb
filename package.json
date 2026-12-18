@@ -78,6 +78,6 @@
   "dependencies": {
     "@connectrpc/connect": "^1.7.0",
     "@connectrpc/connect-node": "^1.7.0",
-    "@xdarkicex/libravdb-contracts": "^2.0.27"
+    "@xdarkicex/libravdb-contracts": "https://codeload.github.com/zephyr-systems/libravdb-contracts/tar.gz/059273030243242f39cd8889ebe60844d52d4faa"
   }
 }
