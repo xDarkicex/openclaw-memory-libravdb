@@ -536,7 +536,7 @@ test("compact normalizes daemon compact response into SDK CompactResult", async 
 
   const result = await context.compact({
     sessionId: "test-session",
-    tokenBudget: 2048,
+    tokenBudget: 4567,
     currentTokenCount: 12345,
   });
 
@@ -555,6 +555,23 @@ test("compact normalizes daemon compact response into SDK CompactResult", async 
   assert.equal(details?.turnsRemoved, 7);
   assert.equal(details?.summaryMethod, "extractive");
   assert.equal(details?.meanConfidence, 0.91);
+});
+
+test("compact rejects token savings that still exceed the host budget", async () => {
+  const rpc = new StaticContractRpc();
+  rpc.mockResponses.set("compact_session", { didCompact: true, tokensAfter: 4567 });
+  const context = buildContextEngineFactory(async () => rpc as never, { rpcTimeoutMs: 1000 });
+
+  const result = await context.compact({
+    sessionId: "test-session",
+    tokenBudget: 2048,
+    currentTokenCount: 12345,
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.compacted, false);
+  assert.equal(result.reason, "target_not_reached");
+  assert.equal(result.result?.tokensAfter, 4567);
 });
 
 test("compact treats an already-compacted daemon session as a successful handoff", async () => {
