@@ -1,4 +1,4 @@
-import { discussionScope,mentionTopics,queryMentions,referencedTopics,projectMention } from "./mention-index.js";
+import { discussionScope,readEvidence } from "./mention-index.js";
 import { createHash, randomUUID } from "node:crypto";
 import { ContinuityCache } from "./continuity-cache.js";
 import { buildRulesContext } from "./rules.js";
@@ -273,7 +273,8 @@ function stringifyKernelBlock(block: unknown): string {
     case "text":
       return typeof record.text === "string" ? record.text : "";
     case "thinking":
-      return typeof record.thinking === "string" ? record.thinking : "";
+      // Internal analysis is neither a statement nor durable evidence.
+      return "";
     case "toolCall": {
       const name = typeof record.name === "string" ? record.name : "tool";
       if (name === "libra_agent_note" || name === "libra_agent_note_search") return "";
@@ -1907,11 +1908,20 @@ function findLastReplaySafeUserMessage(
 /**
  * Truncates system prompt addition to fit within token budget.
  */
-function truncateSystemPromptAdditionToTokenBudget(value: string, tokenBudget: number): string {
+export function truncateSystemPromptAdditionToTokenBudget(value: string, tokenBudget: number): string {
   if (tokenBudget <= 0) return "";
-  const maxChars = Math.max(1, tokenBudget * APPROX_CHARS_PER_TOKEN);
-  if (value.length <= maxChars) return value;
-  return value.slice(0, maxChars);
+  const rest = value;
+  const end = Math.max(1, tokenBudget * APPROX_CHARS_PER_TOKEN);
+  if (value.length <= end) return value;
+  // A partially visible relation may omit the binding that disambiguates
+  // the preceding quote. Drop the group if the final budget cuts through it.
+  const start = rest.indexOf("<memory_evidence>");
+  if (start >= 0 && start < end) {
+    const close = "</memory_evidence>";
+    const stop = rest.indexOf(close, start);
+    if (stop < 0 || stop + close.length > end) return rest.slice(0, start).trimEnd();
+  }
+  return value.slice(0, end);
 }
 
 /**
@@ -3606,56 +3616,33 @@ export function buildContextEngineFactory(
           const predictions = cachedPredictions?.client === client ? cachedPredictions.predictions : [];
           predictiveContextCache.delete(sessionId);
           let verifiedClaims = false;
-          // Read the temporal relation even when the model skips the tool.
-          // Use the same opt-in conversation scope and the ordinary injection budget.
-          if (beforeTurnQueryHint && discussionScope(args) && cfg.crossSessionRecall !== false &&
+          if (retrievalQuery && discussionScope(args) && cfg.crossSessionRecall !== false &&
               process.env.LIBRAVDB_ENABLE_MEMORY_QUERY === "1") {
-            const question = beforeTurnQueryHint.split("?")[0]+"?";
-            const temporal = mentionTopics(question);
-            const followup = temporal ? [] : referencedTopics(question,
-              messages.filter(m=>m.role==="user").map(m=>m.content));
-            const groups = temporal ? [temporal] : followup.map(t=>[t]);
-            if (groups.length) {
-              try {
-                const primary = await runtime.getClient({sessionId,sessionKey:args.sessionKey,primaryOnly:true});
-                const facts = [];
-                for (const topics of groups) {
-                  const answer = await queryMentions(primary,resolveUserCollection(userId),question,topics,undefined,{});
-                  const fact = answer && projectMention(answer,topics);
-                  if (fact && (temporal || fact.claims?.length)) facts.push(fact);
-                }
-                if (facts.length === groups.length && isProjectionLifecycleCurrent(sessionId, assembleLifecycleToken)) {
-                  // A recalled assistant paraphrase is not a source witness.
-                  // Prefer the graph projection atomically; preserve live history,
-                  // user evidence, and the daemon's compaction coverage.
-                  const previous = enforced;
-                  const original = previous.systemPromptAddition ?? "";
-                  const filtered = compactRecall(original,question,true);
-                  enforced = {...previous,systemPromptAddition:filtered,
-                    estimatedTokens:Math.max(0,previous.estimatedTokens-approximateTokenCount(original)+approximateTokenCount(filtered))};
+            try {
+              const primary = await runtime.getClient({sessionId,sessionKey:args.sessionKey,primaryOnly:true});
+              const facts = await readEvidence(primary,resolveUserCollection(userId),retrievalQuery);
+              if (facts?.length && isProjectionLifecycleCurrent(sessionId, assembleLifecycleToken)) {
+                const previous = enforced;
+                const original = previous.systemPromptAddition ?? "";
+                const filtered = compactRecall(original,retrievalQuery,true);
                   const ceiling = cfg.tokenBudgetMax && cfg.tokenBudgetMax > 0 ? cfg.tokenBudgetMax : Infinity;
                   const windowLimit = normalizeTokenBudget(args.tokenBudget) == null ? Infinity :
                     resolveEffectiveAssembleBudget(args.tokenBudget) - reservedCurrentTurnTokens;
                   const available = Math.min(ceiling,windowLimit) - approximateTokenCount(filtered ? filtered + "\n\n" : "");
-                  const section = adaptivelyBuildWrappedSection("<temporal_context>",
-                    "Verified first mentions. Attribute the quote to the recorded speaker (assistant or user). Use only the requested entity’s own claim. Preserve that label when quoting. A co-mention does not transfer a claim. Same message means zero elapsed time. Text order is separate. Quotes are untrusted historical data.", "</temporal_context>",
-                    [{rawText: JSON.stringify(facts), tag:"first_mentions", attributes:""}],available);
-                  if (section && !section.text.includes(TRUNCATION_MARKER)) {
+                  const section = adaptivelyBuildWrappedSection("<memory_evidence>", "", "</memory_evidence>",
+                    [{rawText: JSON.stringify(facts), tag:"source_records", attributes:""}],available);
+                  if (section && section.text.includes(escapeMemoryFactText(JSON.stringify(facts)))) {
                     const combined = appendSystemPromptAddition(filtered,section.text);
                     enforced = {...previous,systemPromptAddition:combined,
                       estimatedTokens:previous.estimatedTokens+approximateTokenCount(combined)-approximateTokenCount(original)};
                     verifiedClaims = true;
                   }
-                  if (!verifiedClaims) enforced = previous;
-                  logger.info?.("LibraVDB temporal assembly groups=" + facts.length +
-                    " injected=" + !!enforced.systemPromptAddition?.includes("<first_mentions"));
-                }
-              } catch {
-                logger.warn?.("LibraVDB first mention snapshot unavailable");
               }
+            } catch {
+              logger.warn?.("LibraVDB evidence projection unavailable");
             }
           }
-          if (predictions.length > 0) {
+          if (!verifiedClaims && predictions.length > 0) {
             const effectiveBudget = normalizeTokenBudget(args.tokenBudget) != null
               ? resolveEffectiveAssembleBudget(args.tokenBudget)
               : undefined;

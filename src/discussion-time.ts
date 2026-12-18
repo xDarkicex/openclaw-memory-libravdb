@@ -7,24 +7,20 @@ interface DatabaseSync {
 const sqliteModule = "node:sqlite";
 import type { QueryOptions } from "./libravdb-client.js";
 
-export const firstDiscussion = /^when did we first (?:discuss|mention|talk about|speak about) (?:the )?([\p{L}\p{N}][\p{L}\p{N} '-]{0,119})\??$/iu;
+import { discussionOperands, numberedTerm } from "./discussion-terms.js";
+import { isDreamPrompt } from "./dream-routing.js";
 
-export function discussionPair(query: string) {
-  const match = /^which came first,? our discussion of ([^?]+)\??$/i.exec(query.trim());
-  if (!match) return;
-  const topics = match[1].split(/\s+or\s+/i).map(t => t.replace(/^our discussion of /i, "").trim());
-  if (topics.length > 2 || topics.some(t => !t || t.length > 120)) return;
-  return topics;
+export function discussionPair(query:string){
+  const operands=discussionOperands(query);
+  return operands?.length===2?operands:undefined;
 }
 
 // An utterance timestamp establishes when a topic came up, not when the
 // underlying event occurred. Never use this for general event-date queries.
 export function findDiscussion(db: DatabaseSync, sessionKey: string, topic: string, zone?: string) {
   const phrase = '"' + topic.replaceAll('"', '""') + '"';
-  const number = /^(?:prop\.?|proposition)\s+(\d{1,3})$/i.exec(topic)?.[1];
-  const expression = number
-    ? `"prop ${number}" OR "proposition ${number}" OR "${number} NO" OR "${number} YES"`
-    : phrase;
+  const numbered=numberedTerm(topic);
+  const expression=numbered ? '"'+numbered.id+'"' : phrase;
   const change = /^(?:changing|improving|updating|replacing|redesigning) (?:our |the )?(.+?) (?:because of|due to|to address) (.+)$/i.exec(topic);
   const issue = /^(.+?) (?:polluting|contaminating|drowning|crowding out) (?:our |the )?(?:search )?results?$/i.exec(change?.[2] ?? topic);
   const issueTerms = issue && subjectTerms(issue[1].replace(/\bentries\b/ig,""));
@@ -40,20 +36,12 @@ export function findDiscussion(db: DatabaseSync, sessionKey: string, topic: stri
   `).all(issueTerms ? `(${issueTerms}) AND ${pollutionTerms} AND ${retrievalTerms}` : expression, sessionKey);
   for (const row of rows) {
     const text = String(row.text);
-    if (/write a dream diary entry from these memory fragments|which came first|when did we first (?:discuss|mention|talk|speak)|^\s*\[tool:/i.test(text)) continue;
+    if (isDreamPrompt(text) || text.trimStart().startsWith("[tool:") ||
+        (text.includes("?") && discussionOperands(text))) continue;
     if (issueTerms && row.role !== "user") continue;
     if (change && issueTerms && !proposals?.some(item => item.recordId === row.message_id)) continue;
-    let offset = -1;
-    if (number) {
-      const named = new RegExp(`\\b(?:prop\\.?|proposition)\\s+${number}\\b`, "i");
-      const vote = new RegExp(`\\b${number}\\s+(?:yes|no)\\b`, "i");
-      offset = text.search(named);
-      if (/\b(?:props?|propositions?|ballot)\b/i.test(text)) {
-        const index = text.search(vote);
-        if (index >= 0 && (offset < 0 || index < offset)) offset = index;
-      }
-      if (offset < 0) continue;
-    }
+    const offset=numbered?.offset(text)??-1;
+    if(numbered && offset<0)continue;
     const date = new Date(Number(row.timestamp));
     if (!Number.isFinite(date.getTime()) || date.getTime() > Date.now()) continue;
     const format = new Intl.DateTimeFormat("sv-SE", {timeZone: zone, dateStyle: "short"});
@@ -140,7 +128,7 @@ export function decisionEvidence(db: DatabaseSync, key: string, subject: string,
 
 export async function discussionTime(ctx: {agentId?:string;sessionKey?:string}, query:string,
   options: QueryOptions, zone?:string) {
-  const topic = firstDiscussion.exec(query.trim())?.[1]?.trim();
+  const topic = discussionOperands(query)?.[0];
   const pair = discussionPair(query);
   const target = decision.exec(query.trim());
   const operation = target?.[1].toLowerCase() === "why" ? "explain" : "when";

@@ -11,7 +11,7 @@ const cutSchema = {
 export const querySchema = {
   type: "object", additionalProperties: false, required: ["query"],
   properties: {
-    query: {type: "string", maxLength: 4096, description: "Preserve the full question. For first mentions use 'When did we first discuss <topic>?' with corpus=all. Keep the original topic without adding search keywords."},
+    query: {type: "string", maxLength: 4096, description: "Preserve the full question. Keep the original topic without adding search keywords."},
     operation: {type: "string", enum: ["auto","when","duration","order","explain","as_of","revision","compare","count"]},
     operands: {type: "object", additionalProperties: {type:"string"}, description: "Named descriptions. Use event, start/end, left/right, or target and optional release."},
     zone: {type: "string", description: "IANA time zone for calendar conversions"},

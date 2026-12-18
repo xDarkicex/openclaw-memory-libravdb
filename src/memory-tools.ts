@@ -1,5 +1,6 @@
+import { discussionOperands } from "./discussion-terms.js";
 import { loggedDecisions } from "./agent-notes.js";
-import { discussionTime, discussionPair } from "./discussion-time.js";
+import { discussionTime } from "./discussion-time.js";
 import { parseQueryOptions, querySchema } from "./query-options.js";
 import type { ClientGetter } from "./plugin-runtime.js";
 import { formatError } from "./format-error.js";
@@ -215,16 +216,12 @@ export function createLibraVdbMemoryTools(
             }
             const corpus = memoryOnly ? "memory" : requested;
             const options = parseQueryOptions(params);
-            if (options.domain === "first_mention") throw new TypeError("Internal domain");
+            if (options.domain === "first_mention" || options.domain === "evidence_projection") throw new TypeError("Internal domain");
             if (/^why did /i.test(query) && options.operation === "when" && !options.operands) options.operation = "explain";
-            const topics = discussionPair(query);
-            if (topics?.length === 1 && !options.operands) {
-              return jsonToolResult({status:"STATUS_INSUFFICIENT_EVIDENCE", missing:["right"],
-                retryable:true, hint:"Keep BOTH topics in one call. Use operation=order, corpus=all and the full original question: Which came first, our discussion of X or Y?"});
-            }
-            if (topics?.length === 2 && options.operation === "when" && !options.operands) options.operation = "order";
-            // Keep a trailing output instruction out of the literal first-mention topic.
-            const topic = query.replace(/^(when did we first discuss [^?]+\?)\s+(?:please\s+)?(?:give|include|provide) (?:me )?(?:the )?date(?: and (?:a )?(?:short )?quote(?: from our discussion)?)?[.!]?$/i, "$1");
+            const topics = discussionOperands(query);
+            if (topics?.length===2 && options.operation==="when" && !options.operands) options.operation="order";
+            const end=query.indexOf("?");
+            const topic=topics && end>=0 && !options.operands ? query.slice(0,end+1) : query;
             const key = JSON.stringify([managerCacheKey(ctx), ctx.sessionId, topic, params.zone, requested, corpus, options],
               (_, value) => typeof value === "bigint" ? value.toString() : value);
             let pending = pendingQueries.get(key);
@@ -264,9 +261,9 @@ export function createLibraVdbMemoryTools(
               : code === 8 ? "capacity" : code === 4 ? "deadline"
               : code === 12 ? "unsupported" : "unavailable";
             if (reason === "invalid_request" && params.operation === "when" && !params.operands &&
-                !/^(?:when did|on (?:what|which) date did) /i.test(query.trim())) {
-              return jsonToolResult({ error: reason, retryable: true,
-                hint: "Retry with the full question, preserving the original topic. For first mentions use 'When did we first discuss <topic>?' with corpus=all. For a structured event supply operands.event." });
+                !query.includes("?")) {
+              return jsonToolResult({error:reason,retryable:true,missing:["operands.event"],
+                hint:"Provide an event operand or the complete question."});
             }
             return jsonToolResult({ disabled: true, error: reason });
           }
