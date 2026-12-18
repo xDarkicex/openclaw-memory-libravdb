@@ -61,3 +61,33 @@ if (args.at(-1).endsWith(".sha256")) {
     }
   });
 }
+
+test("manual install distinguishes matching and outdated daemon prereleases", {
+  skip: !bashAvailable && "Bash is required to run the installer",
+}, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "libravdb-version-"));
+  try {
+    const bin = path.join(root, ".local", "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, "libravdbd"),
+      '#!/bin/sh\n[ "$1" = version ] || exit 1\necho "libravdbd $FIXTURE_VERSION"\n', { mode: 0o755 });
+    for (const version of ["1.9.37-beta.5", "1.9.37-beta.6"]) {
+      const result = spawnSync("bash", ["-c", [
+        'source "$1"',
+        'install_daemon_asset() { echo "FETCH $1"; }',
+        'append_path_once() { :; }',
+        'install_daemon_manual linux amd64',
+      ].join("\n"), "installer-test", installer], {
+        env: { ...process.env, HOME: root, FIXTURE_VERSION: version }, encoding: "utf8",
+      });
+      assert.equal(result.status, 0, result.stderr);
+      if (version.endsWith(".5")) {
+        assert.match(result.stdout, /FETCH .*\/v1\.9\.37-beta\.6\/libravdbd-linux-amd64/);
+      } else {
+        assert.doesNotMatch(result.stdout, /FETCH/);
+      }
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
