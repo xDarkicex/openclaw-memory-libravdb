@@ -515,6 +515,17 @@ export class LibravDBClient {
     return response.toJson();
   }
 
+  private readonly mentionPages = new Set<string>();
+  async insertMentionPage(collection:string,id:string,text:string) {
+    this.guardOpen();
+    const key=collection+":"+id;
+    if (this.mentionPages.has(key)) return;
+    const result=await this.client.insertText({collection:"_internal:mentions:"+collection,id,text});
+    if (!result.ok) throw new Error("Mention ingestion unavailable");
+    if (this.mentionPages.size >= 256) this.mentionPages.clear();
+    this.mentionPages.add(key);
+  }
+
   async insertAgentNote(id: string, text: string, metadata: Record<string, unknown>) {
     this.guardOpen();
     const result = await this.client.insertText({

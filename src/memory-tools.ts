@@ -215,6 +215,7 @@ export function createLibraVdbMemoryTools(
             }
             const corpus = memoryOnly ? "memory" : requested;
             const options = parseQueryOptions(params);
+            if (options.domain === "first_mention") throw new TypeError("Internal domain");
             if (/^why did /i.test(query) && options.operation === "when" && !options.operands) options.operation = "explain";
             const topics = discussionPair(query);
             if (topics?.length === 1 && !options.operands) {
@@ -224,11 +225,11 @@ export function createLibraVdbMemoryTools(
             if (topics?.length === 2 && options.operation === "when" && !options.operands) options.operation = "order";
             // Keep a trailing output instruction out of the literal first-mention topic.
             const topic = query.replace(/^(when did we first discuss [^?]+\?)\s+(?:please\s+)?(?:give|include|provide) (?:me )?(?:the )?date(?: and (?:a )?(?:short )?quote(?: from our discussion)?)?[.!]?$/i, "$1");
-            const key = JSON.stringify([managerCacheKey(ctx), ctx.sessionId, topic, params.zone, corpus, options],
+            const key = JSON.stringify([managerCacheKey(ctx), ctx.sessionId, topic, params.zone, requested, corpus, options],
               (_, value) => typeof value === "bigint" ? value.toString() : value);
             let pending = pendingQueries.get(key);
             if (!pending) {
-              const read = () => manager.queryMemory(topic, ctx, normalizeOptionalString(params.zone), options, corpus);
+              const read = () => manager.queryMemory(topic, ctx, normalizeOptionalString(params.zone), options, corpus, requested === "all");
               pending = read().then(response => {
                 // Concurrent ingestion can invalidate a snapshot. Re-read once from scratch.
                 const result = response as { status?: string; stop?: string };
@@ -248,7 +249,7 @@ export function createLibraVdbMemoryTools(
               const mention = await discussionTime(ctx, topic, options, normalizeOptionalString(params.zone));
               if (mention) return jsonToolResult(mention);
             }
-            const result = memoryOnly && response && typeof response === "object"
+            const result = memoryOnly && (response as {coverage?:string})?.coverage !== "retained_direct_messages" && response && typeof response === "object"
               ? { ...response, scope: { requested, effective: "memory", sessionsIncluded: false } }
               : response;
             if (Buffer.byteLength(JSON.stringify(result, null, 2)) > 16384) {

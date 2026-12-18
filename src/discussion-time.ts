@@ -7,7 +7,7 @@ interface DatabaseSync {
 const sqliteModule = "node:sqlite";
 import type { QueryOptions } from "./libravdb-client.js";
 
-const firstDiscussion = /^when did we first (?:discuss|mention|talk about|speak about) (?:the )?([\p{L}\p{N}][\p{L}\p{N} '-]{0,119})\??$/iu;
+export const firstDiscussion = /^when did we first (?:discuss|mention|talk about|speak about) (?:the )?([\p{L}\p{N}][\p{L}\p{N} '-]{0,119})\??$/iu;
 
 export function discussionPair(query: string) {
   const match = /^which came first,? our discussion of ([^?]+)\??$/i.exec(query.trim());
