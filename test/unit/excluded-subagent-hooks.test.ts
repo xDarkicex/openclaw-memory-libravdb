@@ -58,7 +58,7 @@ test("excluded subagents receive no prompt-hook memory after their parent engine
 
 test("excluded subagents receive no memory tools and spawn rollback restores availability", async t => {
   const { calls, factories, rollback } = await setup(t);
-  assert.equal(factories.length, 16);
+  assert.equal(factories.length, 17);
   for (const factory of factories) {
     if (typeof factory !== "function") continue;
     assert.equal(factory(child), null);

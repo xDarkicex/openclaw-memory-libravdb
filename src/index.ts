@@ -145,7 +145,7 @@ export function register(api: OpenClawPluginApi) {
   const ownsMemorySlot = memSlot === MEMORY_ID;
   if (runtimeOrNull && ownsMemorySlot) {
     const memoryTools = createLibraVdbMemoryTools(runtimeOrNull.getClient, cfg, logger);
-    if (process.env.LIBRAVDB_ENABLE_MEMORY_QUERY === "1") {
+    if (process.env.LIBRAVDB_ENABLE_MEMORY_QUERY !== "0") {
       registerMemoryTool((ctx) => memoryTools.createQueryTool(ctx), { names: ["libravdb_memory_query"] });
     }
     registerMemoryTool((ctx) => memoryTools.createSearchTool(ctx), { names: ["libravdb_memory_search"] });

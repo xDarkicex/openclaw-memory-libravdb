@@ -472,7 +472,7 @@ the daemon's YAML or service environment.
 | `onnxDevice` | string | `cpu` | Accepted schema field; set the actual execution provider on the daemon |
 | `userId` | string | auto-derived | Stable identity for cross-session durable memory |
 | `tenantId` | string | auto-derived | Multi-tenant identifier. Resolved as `cfg.tenantId` > `LIBRAVDB_AGENT_ID` env > `userId`. Isolates the agent to a dedicated `.libravdb` file. |
-| `tenantIdByAgent` | object | — | Per-agent tenant map. String = primary only. Object = `{primary, readAccess?: []}` for cross-tenant search. Unlisted agents fall through to `tenantId` → `userId`. |
+| `tenantIdByAgent` | object | — | Per-agent tenant map. String = primary only. Object = `{primary, readAccess?: []}` for cross-tenant search. Unmapped non-main agents get isolated databases. |
 | `maxRules` | number | 20 | Max hard constraint rules. Set to 0 to disable rules entirely. |
 | `crossSessionRecall` | boolean | `true` | When `false`, only session-scoped memories are retrieved |
 | `compactSessionTokenBudget` | number | `2000` | Auto-compaction budget; `0` disables implicit predictive compaction, unless a positive `compactThreshold` overrides it |
@@ -499,7 +499,7 @@ If you want to run multiple distinct agents (e.g., a "research-agent" and a "cod
 ```
 
 **Per-agent routing on a single host:** If you run multiple agents through one
-OpenClaw instance, use `tenantIdByAgent` to map each agent to its own tenant:
+OpenClaw instance, use `tenantIdByAgent` to override automatic tenant keys.
 
 ```json
 {
@@ -520,7 +520,9 @@ OpenClaw instance, use `tenantIdByAgent` to map each agent to its own tenant:
 }
 ```
 
-Unlisted agents fall through to `tenantId` → `userId`. Zero daemon changes required.
+Main keeps its existing database. Other unmapped agents get a separate database on first use, keyed by a hash of the host tenant identity and agent ID. To retain intentional sharing with an older database, map the agent to that key explicitly. Existing records are never moved.
+
+Temporal queries use only the primary database, even when search has additional read access. The tool is enabled by default. Set `LIBRAVDB_ENABLE_MEMORY_QUERY=0` to disable it.
 
 Search fan-out snapshots the configured read tenants and sends each read with
 its own tenant header. It does not change the default tenant used by concurrent

@@ -112,7 +112,7 @@
             }
           ]
         },
-        "description": "Per-agent tenant overrides. String = primary only. Object = { primary, readAccess?: [] } for cross-tenant search. Unlisted agents fall through to tenantId -> userId."
+        "description": "Per-agent tenant overrides. String = primary only. Object = { primary, readAccess?: [] } for cross-tenant search. Main keeps its existing identity. Other unmapped agents get separate databases."
       },
       "maxRules": {
         "type": "number",

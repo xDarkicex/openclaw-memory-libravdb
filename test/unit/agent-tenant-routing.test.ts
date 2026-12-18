@@ -143,3 +143,15 @@ test("scoped runtime retries only failed startup and drains every tenant before 
   assert.deepEqual([...attempts], [["tenant-a", 2], ["tenant-b", 1], ["default", 1]]);
   await assert.rejects(getClient({ agentId: "a" }), /shut down/);
 });
+
+test("unmapped agents retain independent primary keys across sessions", async () => {
+  const { resolveTenantKey } = await import("../../src/identity.js");
+  const cfg = { tenantId: "existing", tenantIdByAgent: { mapped: "legacy" } };
+  assert.equal(resolveTenantKey(cfg, "main"), "existing");
+  assert.equal(resolveTenantKey(cfg, "mapped"), "legacy");
+  const key = resolveTenantKey(cfg, "agent/a");
+  assert.match(key, /^agent-[a-f0-9]{64}$/);
+  assert.equal(key, resolveTenantKey(cfg, "agent/a"));
+  assert.notEqual(key, resolveTenantKey(cfg, "agenta"));
+  assert.notEqual(key, resolveTenantKey({ tenantId: "other" }, "agent/a"));
+});
