@@ -15,8 +15,8 @@ importers:
         specifier: ^1.7.0
         version: 1.7.0(@bufbuild/protobuf@1.10.1)(@connectrpc/connect@1.7.0(@bufbuild/protobuf@1.10.1))
       '@xdarkicex/libravdb-contracts':
-        specifier: https://codeload.github.com/zephyr-systems/libravdb-contracts/tar.gz/059273030243242f39cd8889ebe60844d52d4faa
-        version: https://codeload.github.com/zephyr-systems/libravdb-contracts/tar.gz/059273030243242f39cd8889ebe60844d52d4faa
+        specifier: 2.0.31
+        version: 2.0.31
     devDependencies:
       '@bufbuild/protobuf':
         specifier: 1.10.1
@@ -778,9 +778,8 @@ packages:
   '@ubjs/node@0.31.0-3':
     resolution: {integrity: sha512-qNMpi2LICNwxGXZyRF8fSDBSpbezyZbEsydrbiMPJOmtOWr4tmZIEl7jkWGHVGShoBvHfFo4eHp5B4UVP928Cg==}
 
-  '@xdarkicex/libravdb-contracts@https://codeload.github.com/zephyr-systems/libravdb-contracts/tar.gz/059273030243242f39cd8889ebe60844d52d4faa':
-    resolution: {tarball: https://codeload.github.com/zephyr-systems/libravdb-contracts/tar.gz/059273030243242f39cd8889ebe60844d52d4faa}
-    version: 2.0.31
+  '@xdarkicex/libravdb-contracts@2.0.31':
+    resolution: {integrity: sha512-qKFNFoNot13JA5Y0zK+FR37fFK58Sbxz3gSkZuOaqjwXVuUpzroaK6Iskn4+5bhFbQCIJLeX+d/ZMM5bgB/ZPA==}
     engines: {node: '>=22'}
 
   abort-controller@3.0.0:
@@ -2669,7 +2668,7 @@ snapshots:
       '@ubjs/node-win32-arm64-msvc': 0.31.0-3
       '@ubjs/node-win32-x64-msvc': 0.31.0-3
 
-  '@xdarkicex/libravdb-contracts@https://codeload.github.com/zephyr-systems/libravdb-contracts/tar.gz/059273030243242f39cd8889ebe60844d52d4faa':
+  '@xdarkicex/libravdb-contracts@2.0.31':
     dependencies:
       '@bufbuild/protobuf': 1.10.1
 
